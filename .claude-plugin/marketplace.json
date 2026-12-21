@@ -1,0 +1,14 @@
+{
+  "name": "slurm-kit",
+  "owner": {
+    "name": "jmcgeeuva"
+  },
+  "plugins": [
+    {
+      "name": "slurm-kit",
+      "source": "./",
+      "description": "Slurm job control for coding agents: queue, logs, training progress, triage, right-sizing, safe submit/cancel and job priority, on the cluster or over SSH."
+    }
+  ],
+  "description": "Slurm job control for coding agents: queue, logs, training progress, triage, right-sizing, safe submit/cancel and job priority, on the cluster or over SSH."
+}

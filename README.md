@@ -1,0 +1,136 @@
+<p align="center"><img src="docs/assets/icon.png" width="96" alt="slurm-kit icon"></p>
+
+<h1 align="center">slurm-kit</h1>
+
+<p align="center"><b>Run your Slurm cluster from a chat with your coding agent.</b><br>
+Ask "how is training going?", "why is this job still pending?" or "my job only used 15% of its memory, fix it", and get a straight answer from <code>squeue</code>, <code>sacct</code> and your logs, without leaving your editor.</p>
+
+<p align="center">An <a href="https://agent-plugins.org">Agent Plugin</a> for Claude Code, Codex, Cursor, GitHub Copilot and other agents that load Agent Plugins.<br>
+One Python file, standard library only. Works on the cluster itself or from your laptop over <code>ssh</code>.</p>
+
+```
+you   > how are my runs doing?
+agent > | Name         | Job   | Epoch/Iter         | Loss   | Status  | Latest validation           |
+        | vit-pretrain | 41001 | ep 13/30 / it 6500 | 1.9102 | RUNNING | val acc@1 61.42 acc@5 84.90 |
+        | llm-eval     | 41010 | it 1400            | 0.7896 | RUNNING | val_loss 0.9011 | ppl 2.46  |
+        | vit-finetune | 41002 | -                  | -      | PENDING | -                           |
+
+you   > anything wrong with my jobs?
+agent > 41003 ablation-noaug will never start: it waits on 40990 with afterok, and 40990 hit its
+        time limit. Cancel and resubmit with afterany.
+        40991 clip-b200 failed in 41 s: "no kernel image is available for execution on the device".
+        This environment's PyTorch doesn't support B200s; run it in your CUDA 12.8 env instead.
+        llm-sweep_3 is queued twice (41011, 41012).
+
+you   > launch the finetune run
+agent > needs 2 GPUs ≥ 42G each, 6 CPUs, 84G RAM, 19:30 (from 3 past runs)
+        fits: b200, a6000, a40, a100-80gb, rtx_pro_6000 (a100-40gb and v100 are too small)
+        submitted to all five; it starts on whichever frees up first. Job 42001.
+
+you   > eval-suite keeps emailing me "Memory Efficiency: 20%"
+agent > Across 8 runs its peak was 15.3G of 64G. Ask for --mem=18G and --cpus-per-task=2,
+        and --time=00:30:00 instead of 3 hours. Shall I update the batch script?
+```
+
+<sub>Tables and numbers are real tool output from the built-in demo cluster (the agent's wording is shortened). You can try it in one minute, see below.</sub>
+
+## Why
+
+Developing on a cluster means a lot of small chores between real work: checking the queue, finding the right log, working out why a job is pending, resubmitting after a timeout, guessing `--mem`. slurm-kit gives your agent tools for those chores and the habits that keep it safe on a shared cluster:
+
+- **It reads your logs for you.** Training progress from plain-text, JSON-lines, timm and Hugging Face Trainer logs, as one table across all your jobs.
+- **It knows why jobs fail or never start.** Dependency deadlocks, per-user GPU caps, out-of-memory, wrong CUDA build for the GPU, port collisions, time limits.
+- **It sizes jobs from what they used.** `--mem`, `--cpus-per-task` and `--time` from every past run (array tasks included), not from one email, and the GPU type and count from measured GPU memory and your own queue waits.
+- **You never pick a GPU.** "Launch the finetune run" sizes it from past runs (or a short smoke test on the cluster), finds every GPU type big enough, reads what is free right now, and submits to all of them at once so it starts wherever it can.
+- **It submits the code you pushed.** `git pull --ff-only` before `sbatch`, no duplicate jobs, safe retry when the controller is busy, resumable chains past the time limit.
+- **It can't wreck the queue.** It cancels by job id only, and a safety hook blocks `scancel -u $USER` and `rm -rf` of a scratch or home folder, whatever tool the agent uses (tested on 29 dangerous and 16 normal commands: `python3 tests/test_guard.py`).
+
+## What's inside
+
+| | What it does |
+|---|---|
+| **`slurm` MCP server** | 15 tools: config, connection check, queue, history, log tail, training progress, launch planning, submit, cancel by id, priority (nice), efficiency and right-sizing, your queue-wait history, triage (doctor), per-GPU environment probe and a GPU scout. [Tool reference](docs/TOOLS.md). |
+| **`slurm-launch`** | "Launch X": writes the batch script if needed, smoke-tests it (which also measures it), sizes the run and submits it to every GPU type large enough. |
+| **`slurm-workflow`** | The safe way to work on a cluster: git-synced code, outputs on scratch, no compute on the login node, cancel by job id only. |
+| **`slurm-watch`** | "How is training going?" as a table, once or every N hours. |
+| **`slurm-doctor`** | Jobs that will never start, jobs that ended badly with the likely cause from the log, and duplicate submissions. |
+| **`slurm-rightsize`** | Turns "Memory Efficiency: 15%" into measured `--mem`, `--cpus-per-task` and `--time`, picks the GPU type that fits the measured GPU memory and starts soonest for you, and updates the batch script. |
+| **`slurm-chain`** | Training longer than the time limit as resumable `afterany` chains, with a check that the next link really resumed. |
+| **`slurm-priority`** | "Run the vision jobs first" reorders your own pending jobs with nice values. |
+| **`slurm-gpu-envs`** | Finds which conda environment works on which GPU type and picks the right one at job start (e.g. a CUDA 12.8 build on Blackwell), instead of excluding nodes. |
+| **`slurm-gpu-scout`** | Reads cluster-wide GPU load as totals only (never other users' names or jobs); used by every launch, and answers "where are GPUs free?". Can be switched off. |
+| **`gpu-node-doctor`** | For jobs that hang with no error: measure failure rates, bisect with tiny jobs, and draft a support ticket. |
+| **Safety hook** | Blocks mass cancels and deleting a whole scratch or home folder. |
+
+## Try it in one minute, no cluster needed
+
+With no config file, the server runs a small **demo cluster**. Clone the repo and start Claude Code with it:
+
+```bash
+git clone https://github.com/jmcgeeuva/slurm-kit.git
+```
+
+```bash
+claude --plugin-dir ./slurm-kit
+```
+
+Then ask "what's in my queue?", "how are my runs doing?" or "anything wrong with my jobs?".
+
+## Install
+
+Pick the setup that matches where your agent runs.
+
+| | Your agent runs **on the cluster** | Your agent runs **on your laptop** |
+|---|---|---|
+| Typical case | Claude Code in a terminal on the login node, or on a machine that has `sbatch` | Claude Code on your Mac/Linux machine, cluster reached by `ssh` |
+| `host` setting | `"local"` | your `~/.ssh/config` alias, e.g. `"mycluster"` |
+| Needs | Python 3.9+ on `PATH` there | VPN up if your site needs it, `ssh mycluster` working with a key, Python 3.9+ on the laptop |
+| Guide | **[Install 1: on the cluster](docs/INSTALL-LOCAL.md)** | **[Install 2: over SSH](docs/INSTALL-SSH.md)** |
+
+Both start the same way in Claude Code:
+
+```bash
+claude plugin marketplace add jmcgeeuva/slurm-kit
+```
+
+```bash
+claude plugin install slurm-kit@slurm-kit
+```
+
+Then tell the agent where your cluster is ("set the Slurm host to local", or "...to mycluster") and ask it to check the connection. Every setting is explained in **[Configuration](docs/CONFIG.md)**.
+
+Other Agent Plugins clients read `plugin.json`, `skills/`, `mcp.json` and `hooks.json` from this repo directly; see the [compatible clients](https://agent-plugins.org/compatible-clients) list for how each one installs a plugin.
+
+## Usage
+
+Ask in plain words; the agent picks the tool.
+
+| Ask | What happens |
+|---|---|
+| "how are my runs doing?" | Progress table from every running job's log |
+| "why is 41003 still pending?" / "anything wrong with my jobs?" | Pending reasons decoded, failed jobs matched to a cause and fix |
+| "launch the finetune run" / "write a Slurm script for train.py and launch it" | Smoke test if it has never run, sizing from measurements, submitted to every GPU big enough |
+| "push and submit `scripts/train.sbatch` in `workdir/myproject`" | `git pull` on the cluster, duplicate check, `sbatch`, job id back |
+| "this needs 5 days but the limit is 3" | A resumable `afterany` chain, checked at each link |
+| "eval-suite only used 15% of its memory" | Measured `--mem`/`--cpus-per-task`/`--time` from all past runs, script updated on request |
+| "run the vision jobs first" | Your pending jobs reordered with nice values |
+| "cancel 41011" | That job, and only that job |
+
+## Requirements
+
+- A Slurm cluster where you can run `squeue`, `sbatch` and `sacct` (tested with Slurm 25.05).
+- Python 3.9 or newer wherever the agent runs. Nothing to `pip install`.
+- For Install 2: OpenSSH (macOS, Linux, or WSL on Windows) and your site's VPN when you are off campus.
+- GPU features (`slurm-gpu-envs`, `gpu-node-doctor`) assume NVIDIA GPUs and conda environments.
+
+## What the agent will and won't do
+
+It reads queue, accounting and log data for **your** jobs. It submits, cancels and reorders jobs only when you ask, cancels by explicit job id only, and never types passwords or one-time codes. To place launches it reads cluster-wide GPU load as totals only, never other users' names or jobs; `gpu_scout: "off"` turns that off. Nothing is sent anywhere except your cluster.
+
+## Contributing
+
+Log formats the progress parser misses, error messages the doctor should recognise, and notes on how your site differs are all welcome. Open an issue with a sample log line (with paths and names removed). See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+MIT, see [LICENSE](LICENSE).

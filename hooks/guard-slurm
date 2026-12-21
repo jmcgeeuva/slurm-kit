@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""PreToolUse guard: blocks cluster commands that are easy to regret.
+
+Denies
+  - mass cancels: scancel by user/name/partition/state/account with no job ids
+  - recursive deletes of a scratch or home root (rm -rf /scratch/$USER, rm -rf ~)
+Everything else gets no opinion, so the client's normal permission flow applies.
+
+Reads one PreToolUse event (Agent Plugins 1.1) on stdin.
+--format claude-code writes Claude Code's hook output instead.
+"""
+import json
+import re
+import shlex
+import sys
+
+MASS = {"-u", "--user", "--me", "-n", "--name", "--jobname", "-p", "--partition",
+        "-t", "--state", "-A", "--account", "-w", "--nodelist", "-q", "--qos"}
+
+
+def commands(event):
+    """Shell command strings in the pending call, from the portable profile or common native shapes."""
+    prof = event.get("tool_profile") or {}
+    if prof.get("name") == "shell":
+        yield prof.get("input", {}).get("command", "")
+    ti = event.get("tool_input")
+    if isinstance(ti, dict):
+        for k in ("command", "cmd", "script"):
+            if isinstance(ti.get(k), str):
+                yield ti[k]
+
+
+WRAPPERS = {"ssh", "xargs", "sudo", "env", "nohup", "time", "timeout", "exec", "srun", "command"}
+
+
+def scancel_problem(segment):
+    try:
+        words = shlex.split(segment)
+    except ValueError:
+        words = segment.split()
+    names = [w.split("/")[-1] for w in words]
+    if "scancel" not in names:
+        return None
+    i = names.index("scancel")
+    # a real scancel call: first word, or run through a wrapper (ssh host scancel ..., xargs scancel, sudo ...)
+    if i and names[0] not in WRAPPERS:
+        return None
+    args = words[i + 1:]
+    ids = [a for a in args if re.fullmatch(r"\d+(?:_\d+|_\[[\d,\-]+\])?(?:\.\w+)?", a)]
+    flags = {a.split("=")[0] for a in args if a.startswith("-")}
+    if not ids and (flags & MASS or not args):
+        return ("scancel without explicit job ids would cancel many jobs at once. "
+                "List the job ids to cancel (e.g. `scancel 4100123 4100124`).")
+    return None
+
+
+def rm_problem(segment):
+    if not re.search(r"\brm\b", segment) or not re.search(r"\s-\w*[rR]\w*\b|--recursive", segment):
+        return None
+    for t in re.findall(r"(?:^|\s)(\S+)", segment):
+        t = t.strip("'\"").rstrip("*").rstrip("/")
+        if t in ("~", "$HOME", "${HOME}", "/scratch", "/home") or \
+                re.fullmatch(r"/(?:scratch|home|project|work)/(?:\$USER|\$\{USER\}|[\w.-]+)", t):
+            return f"Refusing a recursive delete of {t}: that is a whole scratch or home folder."
+    return None
+
+
+def problem(cmd):
+    # inspect every simple command, including ones wrapped in ssh '...'
+    flat = cmd.replace("'", " ").replace('"', " ")  # also see commands quoted for ssh or bash -c
+    for text, seps in ((cmd, r"&&|\|\||;|\||\n|\$\(|`|'|\""), (flat, r"&&|\|\||;|\||\n|\$\(|`")):
+        for seg in re.split(seps, text):
+            seg = seg.strip()
+            for check in (scancel_problem, rm_problem):
+                r = check(seg)
+                if r:
+                    return r
+    return None
+
+
+def main():
+    fmt = sys.argv[2] if len(sys.argv) > 2 and sys.argv[1] == "--format" else "agent-plugins"
+    try:
+        event = json.load(sys.stdin)
+    except json.JSONDecodeError:
+        return
+    reason = next((r for r in map(problem, commands(event)) if r), None)
+    if not reason:
+        return  # no opinion
+    if fmt == "claude-code":
+        out = {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                      "permissionDecision": "deny",
+                                      "permissionDecisionReason": reason}}
+    else:
+        out = {"decision": "deny", "reason": reason}
+    print(json.dumps(out))
+
+
+if __name__ == "__main__":
+    main()

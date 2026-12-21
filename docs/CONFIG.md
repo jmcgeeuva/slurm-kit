@@ -1,0 +1,63 @@
+# Configuration
+
+slurm-kit has one small JSON config file. The easiest way to change it is to ask the agent ("set the Slurm account to my_alloc", "turn the GPU scout to auto"), which calls the `slurm_config` tool and prints the result. Ask "show the Slurm config" to see the file's location and current values.
+
+## Where the file lives
+
+The server uses the first of these that is set:
+
+1. `$SLURM_KIT_CONFIG`: a full path to a JSON file, for keeping several clusters apart (see below).
+2. `$PLUGIN_DATA/config.json` or `$CLAUDE_PLUGIN_DATA/config.json`: the plugin's data folder, when the agent provides one.
+3. `~/.config/slurm-kit/config.json`.
+
+With no file at all, the server runs the built-in **demo cluster**. Files the tools write (`env_matrix.json` from the environment probe, probe job state) go in the same folder as the config.
+
+## Settings
+
+| Key | Default | What it is | Example |
+|---|---|---|---|
+| `host` | `"demo"` | Where Slurm runs. `"local"`: run commands on this machine through `bash -lc` ([Install 1](INSTALL-LOCAL.md)). Any other value is an alias from `~/.ssh/config`, used as `ssh -o BatchMode=yes <host> <command>` ([Install 2](INSTALL-SSH.md)). `"demo"`: the fake cluster. | `"mycluster"` |
+| `account` | `""` | Slurm account added to every submit as `--account`. Leave empty if your site does not need one or your scripts set it. | `"my_alloc"` |
+| `out_root` | `"/scratch/$USER/out"` | Folder on the cluster for job output. A job submitted from `.../myproject` writes its log to `out_root/myproject/logs/<job name>_<job id>.out`, and gets `SLURM_KIT_OUT=out_root/myproject` in its environment for your script to use. Use `$USER` or `$HOME`, not `~`. | `"/scratch/$USER/out"` |
+| `workdir` | `"~/workdir"` | Folder on the cluster that holds your project clones. Its last path part is used to group jobs by project in tables ("vision", "llm-probe"); `remote_dir` in a submit is usually inside it. | `"~/code"` |
+| `gpu_scout` | `"on"` | Live, cluster-wide GPU load (totals only, never other users' names). `"on"`: `slurm_plan` reads it on every launch to pick where the job can start, and `slurm_availability` answers when asked. `"auto"`: also points out when your jobs are stuck pending. `"off"`: no cluster-wide reads; launches are ranked by your own wait history. | `"off"` |
+| `launch_partitions` | `[]` | Partitions `slurm_plan` may use besides the ones you used in the last 30 days. Open partitions you have never used are left out on purpose, because some are reserved by policy rather than by Slurm settings. | `["gpu-h100"]` |
+| `scout_min_pending` | `2` | With `gpu_scout: "auto"`, how many of your jobs must be waiting before the scout is suggested. | `3` |
+| `env_setup` | `""` | Shell line that makes `conda activate` work inside a batch job on your site. Used by the environment probe. | `"module load miniforge && source activate base"` |
+| `gpu_mem` | `{}` | GB of memory per GPU for gres type names the built-in table doesn't know (it covers common NVIDIA and AMD datacenter and workstation GPUs, and reads names like `1g.24gb`). Used by `slurm_efficiency` to pick a GPU type. | `{"l40s_custom": 48}` |
+| `envs` | `[]` | Conda environments the probe tests on each GPU type. | `["torch25", "torch211-cu128"]` |
+
+## Full example
+
+```json
+{
+  "host": "mycluster",
+  "account": "my_alloc",
+  "out_root": "/scratch/$USER/out",
+  "workdir": "~/workdir",
+  "gpu_scout": "auto",
+  "scout_min_pending": 2,
+  "env_setup": "module load miniforge",
+  "envs": ["torch25", "torch211-cu128"]
+}
+```
+
+## Several clusters
+
+Keep one file per cluster and pick it with `SLURM_KIT_CONFIG` when you start the agent:
+
+```bash
+SLURM_KIT_CONFIG=~/.config/slurm-kit/clusterA.json claude
+```
+
+## Per-GPU environments
+
+On clusters with mixed GPU generations, one conda environment often fails on the newest GPUs ("no kernel image is available"). Instead of excluding those nodes, slurm-kit finds which environment works where:
+
+1. Set `envs` (and `env_setup` if needed), then ask "probe my environments on every GPU type". This submits one tiny job per GPU type.
+2. Ask "collect the probe results" when they finish. The matrix is saved as `env_matrix.json` next to the config.
+3. From then on, submits warn when a job could land on a GPU type with no working environment, and the `slurm-gpu-envs` skill can add [`pick-env.sh`](../skills/slurm-gpu-envs/assets/pick-env.sh) to your batch script so the job activates the right one at start.
+
+## Safety hook
+
+The plugin installs a `PreToolUse` hook (`hooks/guard-slurm`) that runs before the agent's shell commands. It blocks `scancel` without explicit job ids (`-u`, `--me`, `-n`, `-p`, `-t`, `-A`, `-w`, `-q` or bare) and `rm -rf` of a scratch or home root. It needs no configuration and reads nothing but the command.

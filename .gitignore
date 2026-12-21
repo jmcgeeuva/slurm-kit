@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.DS_Store
+.env
+# local configs and probe results
+config.json
+env_matrix.json

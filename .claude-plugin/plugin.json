@@ -1,0 +1,33 @@
+{
+  "name": "slurm-kit",
+  "version": "0.5.0",
+  "description": "Slurm job control for coding agents: queue, logs, training progress, triage, right-sizing, safe submit/cancel and job priority, on the cluster or over SSH.",
+  "license": "MIT",
+  "author": {
+    "name": "jmcgeeuva"
+  },
+  "keywords": [
+    "slurm",
+    "hpc",
+    "gpu",
+    "machine-learning"
+  ],
+  "mcpServers": {
+    "slurm": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/mcp/slurm-mcp"
+    }
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/guard-slurm --format claude-code"
+          }
+        ]
+      }
+    ]
+  }
+}
