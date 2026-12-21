@@ -1,6 +1,6 @@
 ---
 name: slurm-doctor
-description: Triage stuck or failed Slurm jobs - jobs that will never start (blocked dependencies, holds, time over the partition limit), jobs held back by per-user caps, jobs that ended badly (time limit with no resume queued, out of memory, wrong-GPU environment, port collisions, crashes), and duplicate submissions. Use when jobs seem stuck, a run failed, the user asks why something isn't running, or after Slurm refused or timed out on a submission.
+description: Triage stuck or failed Slurm jobs - jobs that will never start (blocked dependencies, holds, time over the partition limit), jobs held back by per-user caps, jobs that ended badly (time limit with no resume queued, out of memory, wrong-GPU environment, port collisions, crashes), duplicate submissions, and running GPU jobs that leave their GPUs idle. Use when jobs seem stuck, a run failed, the user asks why something isn't running, or after Slurm refused or timed out on a submission.
 license: MIT
 compatibility: Needs the slurm MCP server from this plugin.
 ---
@@ -13,6 +13,7 @@ compatibility: Needs the slurm MCP server from this plugin.
    - **Capped.** Explain it's the user's own limit; nothing to fix unless they want fewer GPUs per job.
    - **Ended badly.** Likely cause and fix. For "See the log", read the end of the log with `slurm_tail` and say what it shows.
 3. **Duplicates**: same job name queued more than once, not as a chain. Ask which to keep.
+4. **Running GPU jobs not using their GPUs** (checked for jobs running 20+ minutes): never touched the GPU, idle right now, or under 15% per GPU. Give the tool's fix. Some sites cancel GPU jobs that stay idle (for example after 3 hours at the start); if the user knows their site's limit, `slurm_config gpu_idle_hours: <hours>` makes the table show the time left. Cancel only on the user's word.
 
 ## Rules
 

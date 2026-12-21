@@ -12,6 +12,8 @@ Call `slurm_progress`, with `project` set to the current project's folder name u
 
 Show the table as returned, plus at most one line for each job that stopped abnormally (`FAILED`, `TIMEOUT`, `CANCELLED`, `OUT_OF_MEMORY`) with its job id. For those, and for jobs pending with a reason other than Priority/Resources/Dependency, run `slurm_doctor` and give its one-line fix. Report facts only; no commentary on loss curves unless asked.
 
+"GPU use now" is the latest GPU utilization per GPU. If the tool notes that a job hasn't used its GPU yet, run `slurm_doctor` and pass on its fix; some sites cancel idle GPU jobs.
+
 If the progress columns show `-`, the log format wasn't recognized: read a few lines with `slurm_tail` and report the numbers yourself.
 
 ## Repeating

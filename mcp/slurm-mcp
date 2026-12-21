@@ -15,6 +15,7 @@ Use the slurm_config tool to set it from the agent.
 """
 import ast
 import json
+from datetime import datetime
 import os
 import re
 import shlex
@@ -24,10 +25,11 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 HIGH, LOW = 0, 500000
 JOBID = re.compile(r"^\d+(?:_\d+)?$")
+NUM = r"([-+]?\d*\.?\d+(?:e[-+]?\d+)?)"
 
 
 # ---------------------------------------------------------------- config
@@ -139,6 +141,13 @@ DEMO_DOCTOR = """==Q
 40990|vit-pretrain-s0|TIMEOUT|0:0|3-00:00:12|3-00:00:00|/scratch/demo/out/vision/logs/%x_%j.out
 40991|clip-b200|FAILED|1:0|00:00:41|1-00:00:00|/scratch/demo/out/vision/logs/%x_%j.out
 40992|bigbatch|FAILED|1:0|00:12:03|1-00:00:00|/scratch/demo/out/vision/logs/%x_%j.out
+==RUN
+41001|vit-pretrain|gres/gpu:a100:4|5:12:44|gpu
+41010|llm-eval|gres/gpu:b200:1|47:03|gpu
+"""
+DEMO_SSTAT = """41001.batch|cpu=3-02:11:00,gres/gpumem=250000M,gres/gpuutil=371,mem=90G|cpu=3-02:11:00,gres/gpumem=251000M,gres/gpuutil=396,mem=101G
+41010.extern|energy=0|energy=0
+41010.batch|cpu=00:46:10,gres/gpumem=0M,gres/gpuutil=0,mem=31G|cpu=00:46:10,gres/gpumem=0M,gres/gpuutil=0,mem=33G
 """
 DEMO_PROBE = {
     "a100": 'RKGPU NVIDIA A100-SXM4-80GB, 8.0, 570.86\nRKPROBE {"env": "main", "torch": "2.5.1+cu121", "cuda": "12.1", "arch_listed": true, "ok": true}\nRKPROBE {"env": "main-cu128", "torch": "2.11.0+cu128", "cuda": "12.8", "arch_listed": true, "ok": true}',
@@ -155,6 +164,11 @@ DEMO_EFF = "".join(
     "41300.batch|batch|COMPLETED|2-10:04:00||16|30-02:00:00||101000000K|cpu=16|gres/gpumem=70000M,gres/gpuutil=97,mem=101000000K\n"
     "41301|pretrain|OUT_OF_MEMORY|0:40:00|3-00:00:00|16|08:00:00|96G||cpu=16,gres/gpu:a100=4,gres/gpu=4,mem=96G,node=1||gpu\n"
     "41301.batch|batch|OUT_OF_MEMORY|0:40:00||16|08:00:00||100663296K|cpu=16|mem=100663296K\n")
+
+DEMO_SCALE = "".join(
+    f"4220{k}|vit-smoke|CANCELLED by 1|00:09:10|00:20:00|{4 * n}|00:30:00|{48 * n}G||cpu={4 * n},gres/gpu:a100={n},gres/gpu={n},mem={48 * n}G,node=1||gpu\n"
+    f"4220{k}.batch|batch|CANCELLED|00:09:10||{4 * n}|00:30:00||30000000K|cpu={4 * n}|gres/gpumem={30000 * n}M,gres/gpuutil={u},mem=30000000K\n"
+    for k, n, u in ((1, 1, 93), (2, 2, 180), (3, 4, 290)))
 
 DEMO_GRES = "gpu|gpu:a100:8(S:0-1)\ngpu|gpu:a6000:8(S:0-1)\ngpu|gpu:b200:8(S:0-1)\ninteractive|gpu:rtx_3090:4(S:0)\n"
 DEMO_WAITS = "".join(
@@ -183,10 +197,12 @@ gpu-node035|gpu|gpu:v100:4(S:0-1)|gpu:v100:0(IDX:N/A)|idle|0/36/0/36|384000|0|v1
 gpu-node040|gpu|gpu:b200:8(S:0-1)|gpu:b200:8(IDX:0-7)|alloc|120/0/0/120|2000000|1900000|b200|
 gpu-node050|interactive|gpu:rtx_3090:4(S:0)|gpu:rtx_3090:1(IDX:0)|mix|8/24/0/32|128000|20000|rtx_3090|
 gpu-node060|lab-private|gpu:h100:8(S:0-1)|gpu:h100:0(IDX:N/A)|idle|0/96/0/96|1000000|0|h100|
+gpu-node070|gpu-mig|gpu:1g.24gb:32(S:0-1)|gpu:1g.24gb:20(IDX:0-19)|mix|60/68/0/128|2200000|900000|rtxpro6000,mig|
 ==PARTS
-PartitionName=gpu AllowGroups=ALL AllowAccounts=ALL DenyAccounts=(null) MaxTime=3-00:00:00 State=UP
+PartitionName=gpu AllowGroups=ALL AllowAccounts=ALL DenyAccounts=(null) MaxTime=3-00:00:00 State=UP DefMemPerCPU=4000 TRESBillingWeights=CPU=3.5,Mem=0.25G,GRES/gpu=180,GRES/gpu:a100=480,GRES/gpu:b200=1270,GRES/gpu:v100=21
 PartitionName=interactive AllowGroups=ALL AllowAccounts=ALL MaxTime=12:00:00 State=UP
 PartitionName=lab-private AllowGroups=otherlab AllowAccounts=otherlab MaxTime=7-00:00:00 State=UP
+PartitionName=gpu-mig AllowGroups=ALL AllowAccounts=ALL MaxTime=3-00:00:00 State=UP DefMemPerCPU=4000 TRESBillingWeights=CPU=0,Mem=0G,GRES/gpu=0
 ==PEND
 gpu|gres/gpu:b200:2
 gpu|gres/gpu:b200:4
@@ -201,6 +217,9 @@ demo users
 
 
 def demo(cmd):
+    if "==S0" in cmd:
+        return "".join(f"==S{k}\n" + "".join(f"step {s * 50} | loss {2.4 - s * 0.01:.3f} | {r * (1 + s % 3 * 0.01):.1f} samples/s\n"
+                                              for s in range(1, 9)) for k, r in enumerate((412.0, 801.5, 1290.0)))
     if "==GNODES" in cmd:
         return DEMO_PLAN
     if "sinfo --version" in cmd:
@@ -211,6 +230,8 @@ def demo(cmd):
         return DEMO_WAITS
     if "==NODES" in cmd:
         return DEMO_AVAIL
+    if cmd.startswith("sstat"):
+        return DEMO_SSTAT
     if "==Q;" in cmd:
         return DEMO_DOCTOR
     if "==L0" in cmd:
@@ -230,6 +251,8 @@ def demo(cmd):
         return DEMO_PROBE.get(m.group(1), "") + "\n"
     if cmd.startswith("squeue") and " -n " in cmd:
         return ""
+    if cmd.startswith("squeue") and "%i|%b" in cmd:
+        return "41001|gres/gpu:a100:4\n41010|gres/gpu:b200:1\n"
     if cmd.startswith("squeue") and "%V" in cmd:
         return "41002|Priority|2026-12-21T08:00:00\n41003|Priority|2026-12-21T08:00:00\n"
     for ids, value in re.findall(r"scontrol update JobId=([\d,]+) Nice=(\d+)", cmd):
@@ -247,6 +270,10 @@ def demo(cmd):
         n = int(re.search(r"-n (\d+)", cmd).group(1))
         log = DEMO_LOG2 if "41010" in cmd else DEMO_LOG
         return "\n".join(log.splitlines()[-n:]) + "\n"
+    if cmd.startswith("sacct") and "-j 4220" in cmd and "MaxRSS" in cmd:
+        return DEMO_SCALE
+    if cmd.startswith("sacct") and "-j 4220" in cmd and "StdOut" in cmd:
+        return "".join(f"4220{k}|vit-smoke|/scratch/demo/out/vision/logs/%x_%j.out\n" for k in (1, 2, 3))
     if cmd.startswith("sacct") and "MaxRSS" in cmd:
         return DEMO_EFF
     if cmd.startswith("sacct"):
@@ -293,7 +320,7 @@ def matches(job, word):
 
 def t_config(args, cfg):
     keys = ("host", "account", "out_root", "workdir", "gpu_scout", "env_setup", "envs", "scout_min_pending", "gpu_mem",
-            "launch_partitions")
+            "launch_partitions", "gpu_idle_hours")
     changes = {k: v for k, v in args.items() if k in keys and v not in (None, "")}
     if changes.get("gpu_scout") not in (None, "off", "on", "auto"):
         raise ClusterError("gpu_scout must be off, on or auto")
@@ -351,7 +378,7 @@ def t_tail(args, cfg):
 
 
 
-GPU_RX = re.compile(r"gpu:(?:([A-Za-z][\w.-]*):)?(\d+)")
+GPU_RX = re.compile(r"gpu:(?:([A-Za-z0-9][\w.-]*):)?(\d+)")  # type may start with a digit (MIG: 1g.24gb)
 
 
 def data_dir():
@@ -533,6 +560,24 @@ def cluster_gpu_types(cfg):
 
 
 MIG = re.compile(r"^\d+g\.\d+gb$", re.I)
+
+
+def billing_weights(p):
+    """Parse a partition's TRESBillingWeights into {cpu, mem (per GB), gpu, gpu:<type>}."""
+    w = {}
+    per_gb = {"K": 1024 * 1024, "M": 1024, "": 1024, "G": 1, "T": 1 / 1024}
+    for k, v, unit in re.findall(r"([\w/:.-]+)=([\d.]+)([KMGT]?)", p.get("TRESBillingWeights", "")):
+        k = k.lower().replace("gres/", "")
+        w[k] = float(v) * (per_gb[unit] if k == "mem" else 1)  # mem weight is per MB unless suffixed
+    return w
+
+
+def su_per_hour(weights, cpus, mem_gb, ngpu, gtype):
+    """Billing units per hour as Slurm sums them (no PriorityFlags=MAX_TRES); no weights -> Slurm bills CPUs."""
+    if not weights:
+        return float(cpus or 1), False
+    g = weights.get(f"gpu:{gtype}", weights.get("gpu", 0.0))
+    return weights.get("cpu", 0.0) * (cpus or 1) + weights.get("mem", 0.0) * (mem_gb or 0) + g * ngpu, True
 
 
 SHORT_PART = re.compile(r"interactive|debug|devel|^dev|test", re.I)
@@ -1049,6 +1094,10 @@ def measured_need(jobs, name, ids, headroom):
         need["cpus"] = max(1, -(-int(pct(busy, 0.9) * 1.5 * 100) // 100))
     if gpumem:
         need["gpu_mem"] = max(gpumem * (1 + headroom), gpumem + 2)
+    utils = [j["gpuutil"] / max(j["gpus"], 1) for j in runs if j.get("gpuutil") is not None and j["gpus"]]
+    if utils and max(utils) < 10:
+        need["util_note"] = (f"the measured runs barely used the GPU (≤{max(utils):.0f}% per GPU): check that the "
+                             "code runs on the GPU, and move CPU-only work to a CPU job before launching")
     if not ids:
         if any(j["state"] == "TIMEOUT" for j in runs):
             need["time_note"] = "some runs hit the time limit: use a chain (slurm-chain)"
@@ -1081,8 +1130,9 @@ def t_plan(args, cfg):
                   (src + f", peak × {1 + headroom:.1f}" if mem else "-")),
                  ("--time", fmt_time(tsec) if tsec else "script/default", "given" if "time" in given else
                   (src + ", longest × 1.5" if tsec else "-"))])]
-    if need.get("time_note"):
-        lines.append(f"Note: {need['time_note']}.")
+    for k in ("time_note", "util_note"):
+        if need.get(k):
+            lines.append(f"Note: {need[k]}.")
     if not need and not given:
         lines.append("No measurements: run a smoke test first (slurm-launch skill) or pass gpu_mem/mem/cpus_per_task "
                      "estimated from the code.")
@@ -1129,15 +1179,50 @@ def t_plan(args, cfg):
     except ClusterError:
         pass
     allowed = set(cfg.get("launch_partitions") or []) | used_parts
+    # GPU slices (MIG) are judged on their own: never for multi-GPU runs, and in the main request only when the
+    # run is light (inference, evaluation, small models), because a slice has a fraction of a GPU's compute.
+    slices = [nd for nd in nodes if MIG.match(nd["type"])]
+    nodes = [nd for nd in nodes if not MIG.match(nd["type"])]
     unused = sorted({nd["part"] for nd in nodes} - allowed) if allowed else []
     if allowed:
         nodes = [nd for nd in nodes if nd["part"] in allowed]
+    light = bool(args.get("light"))
+    slice_fit = []
+    for nd in slices:
+        nd["gmem"] = node_gpu_mem(nd["type"], nd["feats"], nd["part"], cfg)
+        mt = to_sec(usable.get(nd["part"], {}).get("MaxTime", ""))
+        if (n == 1 and gmem and nd["gmem"] and nd["gmem"] >= gmem and not (cpus and nd["cpu_tot"] and nd["cpu_tot"] < cpus)
+                and not (mem and nd["mem_tot"] and nd["mem_tot"] < mem) and not (tsec and mt and mt < tsec)):
+            slice_fit.append(nd)
+    if light:
+        nodes += slice_fit
+    slice_alt = []
+    if slice_fit and not light:
+        sp = sorted({nd["part"] for nd in slice_fit})
+        mt = min((to_sec(usable.get(p, {}).get("MaxTime", "")) or 0) for p in sp)
+        st = min(tsec * 4, mt) if tsec and mt else (tsec * 4 if tsec else None)
+        free = sum(nd["free"] for nd in slice_fit if nd["state"] in ("idle", "mix", "mixed"))
+        alt = {"partition": ",".join(sp), "gres": "gpu:1", **({"cpus_per_task": cpus} if cpus else {}),
+               **({"mem": f"{-(-int(mem * 10) // 10)}G"} if mem else {}), **({"time": fmt_time(st)} if st else {})}
+        w = billing_weights(usable.get(sp[0], {}))
+        c, wt = su_per_hour(w, cpus, mem, 1, slice_fit[0]["type"])
+        slice_alt = ["", f"## Alternative: a GPU slice ({slice_fit[0]['type']}, {slice_fit[0]['gmem']:.0f}G)",
+                     f"Your run fits in one slice{' (' + str(free) + ' free now)' if live else ''}"
+                     + (", and slices cost nothing in SUs here" if wt and c == 0 else "") +
+                     ". A slice has a fraction of a full GPU's compute, so it suits inference, evaluation and small "
+                     "models; training runs several times slower (the time limit below is ×4). Pass light: true to "
+                     "include slices in the main request.",
+                     "slurm_submit arguments: " + json.dumps(alt)]
+    budget = float(args["max_su_per_hour"]) if args.get("max_su_per_hour") not in (None, "") else None
+    def_mem = lambda part: float(usable.get(part, {}).get("DefMemPerCPU", 0) or 0) / 1024 * (cpus or 1)
     matrix = load_matrix()
     for nd in nodes:
-        nd["gmem"] = node_gpu_mem(nd["type"], nd["feats"], nd["part"], cfg)
+        nd["gmem"] = nd.get("gmem") or node_gpu_mem(nd["type"], nd["feats"], nd["part"], cfg)
+        w = billing_weights(usable.get(nd["part"], {}))
+        nd["su"], nd["weighted"] = su_per_hour(w, cpus, mem or def_mem(nd["part"]), n, nd["type"])
         why = []
-        if MIG.match(nd["type"]):
-            why.append("GPU slice")
+        if budget is not None and nd["weighted"] and nd["su"] > budget:
+            why.append(f"≈{nd['su']:.0f} SU/h, over max_su_per_hour")
         if gmem and (nd["gmem"] is None or nd["gmem"] < gmem):
             why.append(f"{nd['gmem']:.0f}G per GPU" if nd["gmem"] else "memory unknown (set gpu_mem)")
         if live and nd["total"] < n:
@@ -1160,15 +1245,17 @@ def t_plan(args, cfg):
     bad = [nd for nd in nodes if nd["why"]]
     if not good:
         reasons = sorted({f"{nd['type']}: {', '.join(nd['why'])}" for nd in bad})
-        return "\n".join(lines + ["", "No GPU you can use fits this run:", *[f"- {r}" for r in reasons]])
+        return "\n".join(lines + ["", "No GPU you can use fits this run:", *[f"- {r}" for r in reasons]] + slice_alt)
 
     # Express "any of these GPUs": whole partitions where every GPU node fits, plus mixed partitions via --constraint
     parts_all = sorted({nd["part"] for nd in good})
     clean = [p for p in parts_all if not any(nd["part"] == p for nd in bad)]
-    bad_feats = {f.lower() for nd in bad for f in nd["feats"]}
+    bad_feats = {f.lower() for nd in bad if nd["part"] in parts_all for f in nd["feats"]}
     tokens, can_constrain = set(), bool(good) and live
     for nd in good:
         ty = re.sub(r"[^a-z0-9]", "", nd["type"].lower())
+        if MIG.match(nd["type"]):
+            ty = "mig"  # slice nodes carry a "mig" feature, not the slice name
         tok = next((f for f in nd["feats"] if ty in re.sub(r"[^a-z0-9]", "", f.lower()) and f.lower() not in bad_feats), None)
         if tok is None:
             can_constrain = False
@@ -1181,21 +1268,30 @@ def t_plan(args, cfg):
     used_good = [nd for nd in good if nd["part"] in parts]
 
     # Rank GPU types by what is free right now (live), else by your own wait history
-    by_type = defaultdict(lambda: {"parts": set(), "nodes": 0, "now": 0, "free": 0, "total": 0, "gmem": 0})
+    by_type = defaultdict(lambda: {"parts": set(), "nodes": 0, "now": 0, "free": 0, "total": 0, "gmem": 0, "su": {}})
     for nd in used_good:
         r = by_type[nd["type"]]
         r["parts"].add(nd["part"]); r["nodes"] += 1; r["now"] += nd["now"]; r["free"] += nd["free"] if nd["state"] in ("idle", "mix", "mixed") else 0
         r["total"] += nd["total"]; r["gmem"] = nd["gmem"] or 0
+        r["su"][nd["part"]] = (nd["su"], nd["weighted"])
     rows = []
     for t, r in by_type.items():
         pend_g = sum(pend.get(p, 0) for p in r["parts"]) if live else 0
         med = pct(waits[t], 0.5) if len(waits[t]) >= 3 else None
-        rows.append((-(r["now"]), med if med is not None else 1e12, -r["free"], r["gmem"], t, r, pend_g, med))
-    rows.sort()
+        weighted = [c for c, wt in r["su"].values() if wt]
+        r["cost"] = max(weighted) if weighted else None  # the partition that bills by GPU is what you would pay
+        bucket = 4 if med is None else next(i for i, lim in enumerate((900, 3600, 14400, 1e18)) if med <= lim)
+        # near-ties (both free now, or waits in the same range) go to the cheaper GPU
+        rows.append((-(r["now"] > 0), bucket, r["cost"] if r["cost"] is not None else 1e12, -r["free"], r["gmem"],
+                     t, r, pend_g, med))
+    rows.sort(key=lambda x: x[:5])
+    rows = [(None, None, None, None, x[5], x[6], x[7], x[8]) for x in rows]
+    has_cost = any(x[5]["cost"] is not None for x in rows)
     head = ["GPU type", "Memory", "Partitions", "Nodes that fit it now" if live else "Nodes", "Free GPUs", "GPUs pending (partition)",
-            "Your median wait (30 d)"]
+            "Your median wait (30 d)"] + (["SU/hour"] if has_cost else [])
     trows = [(t, f"{r['gmem']:.0f}G" if r["gmem"] else "?", ",".join(sorted(r["parts"])), r["now"] if live else r["nodes"],
               r["free"] if live else "-", pg if live else "-", fmt_wait(med) if med is not None else "-")
+             + ((("0 (free)" if r["cost"] == 0 else f"≈{r['cost']:.0f}") if r["cost"] is not None else "-",) if has_cost else ())
              for _a, _b, _c, _d, t, r, pg, med in rows]
     lines += ["", "## GPUs that fit, best first" + (" (live, totals only)" if live else " (live reads off: by your wait history)"),
               table(head, trows)]
@@ -1227,6 +1323,17 @@ def t_plan(args, cfg):
                "soonest for you)." if rows[0][7] is not None else ". Nothing fits on a node right now; it will start on "
                "the first that frees up."),
               "slurm_submit arguments: " + json.dumps(sub_args)]
+    costs = sorted(x[5]["cost"] for x in rows if x[5]["cost"] is not None)
+    if costs:
+        span = f"≈{costs[0]:.0f}" + (f"–{costs[-1]:.0f}" if costs[-1] > costs[0] * 1.1 else "")
+        lines.append(f"Cost: {span} SU per hour depending on the GPU it lands on"
+                     + (f", so up to ≈{costs[-1] * tsec / 3600:.0f} SU if it uses the whole time limit" if tsec else "")
+                     + ("." if budget is not None else ". To cap it, pass max_su_per_hour and the expensive GPU types are left out."))
+    unweighted = sorted({p for x in rows for p, (_c, wt) in x[5]["su"].items() if not wt})
+    if unweighted and costs:
+        lines.append("Partitions with no billing weights (" + ", ".join(unweighted) + ") are charged by CPU count in "
+                     "Slurm's accounting; your site may bill them differently.")
+    lines += slice_alt
     if args.get("script") and live:
         rdir = args.get("remote_dir") or "."
         opts = " ".join(f"--{k.replace('_', '-')}={shlex.quote(str(v))}" for k, v in sub_args.items())
@@ -1241,6 +1348,137 @@ def t_plan(args, cfg):
     lines.append("The job may land on any of these GPU types: start it with pick-env.sh (slurm-gpu-envs) so it "
                  "activates the environment that works on the GPU it gets.")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- multi-GPU scaling check
+
+TS_RX = re.compile(r"(\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d)")
+STEP_RX = re.compile(r"\b(?:iter(?:ation)?|it|step|global_step)\b[\s:=\[]*(\d+)", re.I)
+UNIT = r"(samples?|examples?|images?|imgs?|img|tokens?|toks?|seqs?|sequences?)"
+RATE_RXS = [  # value then unit ("412 samples/s"), unit then value ("tok/s 41.2k"), key=value ("samples_per_second=412")
+    re.compile(NUM + r"\s*([km]?)\s*" + UNIT + r"\s*/\s*s(?:ec)?\b", re.I),
+    re.compile(UNIT + r"\s*/\s*s(?:ec)?\b[\s:=]*" + NUM + r"\s*([km]?)\b", re.I),
+    re.compile(UNIT + r"_?per_?sec(?:ond)?['\"]?[\s:=]*" + NUM + r"\s*([km]?)\b", re.I),
+]
+MULT = {"": 1, "k": 1e3, "m": 1e6}
+
+
+def throughput(log):
+    """(rate, unit, how) from a training log: logged samples/tokens per second, else it/s, else step timestamps."""
+    rates, unit = [], None
+    for line in log.splitlines():
+        for i, rx in enumerate(RATE_RXS):
+            m = rx.search(line)
+            if m:
+                g = m.groups()
+                val, k, u = (g[0], g[1], g[2]) if i == 0 else (g[1], g[2], g[0])
+                rates.append(float(val) * MULT[k.lower()])
+                unit = next(full for pre, full in (("tok", "token"), ("im", "image"), ("seq", "sequence"),
+                                                   ("ex", "example"), ("sa", "sample")) if u.lower().startswith(pre))
+                break
+    if rates:
+        tail = rates[len(rates) // 2:]  # skip warm-up
+        return sorted(tail)[len(tail) // 2], unit + "s/s", "logged"
+    its = []
+    for line in log.splitlines():
+        m = re.search(NUM + r"\s*it/s\b", line) or re.search(NUM + r"\s*s/it\b", line)
+        if m:
+            v = float(m.group(1))
+            its.append(v if "it/s" in m.group(0) else (1 / v if v else 0))
+    if its:
+        tail = its[len(its) // 2:]
+        return sorted(tail)[len(tail) // 2], "steps/s", "it/s in log"
+    pts = []
+    for line in log.splitlines():
+        t, st = TS_RX.search(line), STEP_RX.search(line)
+        if t and st:
+            pts.append((datetime.fromisoformat(t.group(1).replace(" ", "T")).timestamp(), int(st.group(1))))
+    pts = pts[len(pts) // 2 - 1:] if len(pts) >= 4 else pts
+    if len(pts) >= 2 and pts[-1][0] > pts[0][0] and pts[-1][1] > pts[0][1]:
+        return (pts[-1][1] - pts[0][1]) / (pts[-1][0] - pts[0][0]), "steps/s", "step timestamps"
+    return None, None, None
+
+
+def log_path(jid, name, path):
+    base, _, task = jid.partition("_")
+    return (path.replace("%j", jid).replace("%A", base).replace("%a", task)
+            .replace("%x", name).replace("%u", "$USER").replace("%%", "%"))
+
+
+def t_scaling(args, cfg):
+    ids = [str(i) for i in args.get("job_ids", []) if JOBID.match(str(i))]
+    if not ids:
+        raise ClusterError("give job_ids: short test runs of the same script at different GPU counts (e.g. 1 and 2)")
+    thr = float(args.get("threshold", 0.8))
+    per_gpu = args.get("per_gpu_batch", True)
+    jobs = read_usage(cfg, ids)
+    meta = [l.split("|") for l in run(f"sacct -X -n -P -j {','.join(ids)} --format=JobID,JobName,StdOut", cfg).splitlines()
+            if l.count("|") >= 2]
+    paths = {m[0]: log_path(m[0], m[1], m[2]) for m in meta if m[2].strip()}
+    order = [i for i in ids if i in paths]
+    logs = sections(run("; ".join(f'echo ==S{k}; tail -n 400 "{paths[i]}" 2>/dev/null' for k, i in enumerate(order)),
+                        cfg, timeout=90)) if order else {}
+    runs = []
+    for k, i in enumerate(order):
+        j = jobs.get(i, {})
+        n = j.get("gpus") or 1
+        rate, unit, how = throughput("\n".join(logs.get(f"S{k}", [])))
+        if rate is None:
+            runs.append((n, i, None, None, how, j))
+            continue
+        glob = rate * n if (unit == "steps/s" and per_gpu) else rate
+        runs.append((n, i, glob, unit, how, j))
+    runs.sort(key=lambda r: (r[0], r[1]))
+    ok = [r for r in runs if r[2]]
+    rows, verdict = [], None
+    if ok:
+        n0, g0 = ok[0][0], ok[0][2]
+        best = n0
+        for n, i, g, unit, how, j in runs:
+            util = (j.get("gpuutil") or 0) / n if j.get("gpuutil") is not None else None
+            if g is None:
+                rows.append((i, n, "-", "-", "-", f"{util:.0f}%" if util is not None else "-", "no speed found in the log"))
+                continue
+            speed = g / g0
+            eff = speed / (n / n0)
+            if eff >= thr and n > best:
+                best = n
+            unit_s = ("samples" if unit == "steps/s" and per_gpu else unit.split("/")[0]) if unit else ""
+            rows.append((i, n, f"{g:,.1f} {unit_s}/s" if unit_s != "steps" else f"{g:.3g} steps/s", f"×{speed:.2f}",
+                         f"{eff:.0%}", f"{util:.0f}%" if util is not None else "-", how))
+        verdict = best
+    out = ["## Throughput by GPU count",
+           table(["Job", "GPUs", "Throughput (whole job)", "Speedup", "Scaling efficiency", "GPU use (max, per GPU)", "Read from"], rows)]
+    if any(r[4] in ("it/s in log", "step timestamps") for r in ok) and per_gpu:
+        out.append("Steps per second were multiplied by the GPU count, assuming each GPU keeps the same batch size "
+                   "(the usual DDP setup). If the total batch stays fixed instead, pass per_gpu_batch: false.")
+    if not ok:
+        out.append("No speed found in the logs. Print samples/s (or tokens/s), or step numbers with timestamps, and "
+                   "rerun the test jobs.")
+        return "\n".join(out)
+    first = ok[0][5]
+    if first.get("gpuutil") is not None and first["gpuutil"] / ok[0][0] < 50:
+        out.append(f"The GPU sat mostly idle even with {ok[0][0]} GPU(s) ({first['gpuutil'] / ok[0][0]:.0f}% at most): "
+                   "fix data loading first (more DataLoader workers, data on local scratch, fewer tiny files). Adding "
+                   "GPUs won't help until that's fixed.")
+    if len({r[0] for r in ok}) < 2:
+        out.append("Only one GPU count was measured: run the same short test with another count to compare.")
+    else:
+        out.append(f"Use gpus: {verdict} in slurm_plan: that is the largest count still scaling at ≥{thr:.0%} "
+                   "efficiency. More GPUs than that cost GPU hours (and queue time) without finishing much sooner.")
+    best_run = next(r for r in ok if r[0] == verdict)
+    g, unit = best_run[2], best_run[3]
+    secs = None
+    if args.get("total_steps") and unit == "steps/s":
+        secs = float(args["total_steps"]) / (g / verdict if per_gpu else g)
+        what = f"{float(args['total_steps']):,.0f} steps"
+    elif args.get("total_samples") and unit != "steps/s":
+        secs = float(args["total_samples"]) / g
+        what = f"{float(args['total_samples']):,.0f} {unit.split('/')[0]}"
+    if secs:
+        out.append(f"Time for {what} on {verdict} GPU(s): ≈{fmt_time(secs * 1.25)} with a 25% buffer; pass it as "
+                   "time to slurm_plan.")
+    return "\n".join(out)
 
 
 # ---------------------------------------------------------------- environment per GPU type
@@ -1384,12 +1622,75 @@ LOG_ERRORS = [
 ]
 
 
+def gpu_activity(cfg, ids):
+    """Live GPU use of running jobs from sstat: {id: {"now": %, "max": %, "mem": GB}}, percent summed over GPUs.
+
+    sstat's TRESUsageInAve holds the latest sample and TRESUsageInMax the highest since the job started."""
+    ids = [i for i in ids if JOBID.match(i)]
+    if not ids:
+        return {}
+    try:
+        out = run(f"sstat -a -n -P -j {','.join(ids)} --format=JobID,TRESUsageInAve,TRESUsageInMax", cfg, timeout=60)
+    except ClusterError:
+        return {}
+    res = {}
+    for line in out.splitlines():
+        f = line.split("|")
+        if len(f) < 3:
+            continue
+        r = res.setdefault(f[0].split(".")[0], {"now": 0, "max": 0, "mem": 0.0, "seen": False})
+        for key, col in (("now", 1), ("max", 2)):
+            v = tres(f[col], "gres/gpuutil")
+            if v and v.isdigit():
+                r[key], r["seen"] = max(r[key], int(v)), True
+        gm = to_gb(tres(f[2], "gres/gpumem") or "")
+        if gm:
+            r["mem"] = max(r["mem"], gm)
+    return {k: v for k, v in res.items() if v["seen"]}
+
+
+def idle_gpu_rows(running, cfg, min_minutes=20):
+    """Running GPU jobs that are not using their GPUs: never touched them, idle now, or far below capacity."""
+    gjobs = {}
+    for l in running:
+        f = l.split("|")
+        if len(f) >= 5 and sum(gpus(f[2]).values()) and (to_sec(f[3]) or 0) >= min_minutes * 60:
+            gjobs[f[0]] = (f[1], sum(gpus(f[2]).values()), to_sec(f[3]), f[4])
+    act = gpu_activity(cfg, list(gjobs))
+    limit = float(cfg.get("gpu_idle_hours") or 0)
+    rows = []
+    for jid, (name, n, el, part) in gjobs.items():
+        a = act.get(jid)
+        if not a:
+            continue
+        if a["max"] == 0:
+            what = f"has not used its GPU{'s' if n > 1 else ''} in {fmt_wait(el)}"
+        elif a["now"] == 0:
+            what = "GPU idle right now (used earlier)"
+        elif a["now"] / n < 15:
+            what = f"{a['now'] / n:.0f}% per GPU right now"
+        else:
+            continue
+        risk = ""
+        if limit and a["max"] == 0 and not SHORT_PART.search(part):
+            left = limit * 3600 - el
+            risk = (f"past the site's {limit:g} h idle limit" if left <= 0 else f"{fmt_wait(left)} left before the "
+                    f"site's {limit:g} h idle limit")
+        fix = ("CPU-only work at the start (data download, preprocessing, caching)? Move it to a CPU job and start "
+               "the GPU job after it (dependency afterok). Stuck on I/O or a hang? Read the log with slurm_tail."
+               if a["max"] == 0 else "Data loading is the usual cause: more DataLoader workers, data on local "
+               "scratch, fewer tiny files. Finished but not exiting? Check the log.")
+        rows.append((jid, name, n, what, risk or "-", fix))
+    return rows
+
+
 def t_doctor(args, cfg):
     days = int(args.get("days", 2))
     out = sections(run(
         "echo ==Q; squeue -u $USER -h -t PD,R,CF,S -o '%i|%j|%T|%r|%E'; "
         f"echo ==DONE; sacct -u $USER -X -n -P -S now-{days}days "
-        "--format=JobID,JobName,State,ExitCode,Elapsed,Timelimit,StdOut", cfg, timeout=90))
+        "--format=JobID,JobName,State,ExitCode,Elapsed,Timelimit,StdOut; "
+        "echo ==RUN; squeue -u $USER -h -t R -o '%i|%j|%b|%M|%P'", cfg, timeout=90))
     queue = [l.split("|") for l in out["Q"] if l.count("|") >= 4]
     rows_bad, rows_wait = [], []
     for jid, name, state, reason, dep in queue:
@@ -1444,6 +1745,12 @@ def t_doctor(args, cfg):
               table(["Job", "Name", "State", "Exit", "Elapsed", "Likely cause / fix", "Last log line"], rows_end)]
     if dups:
         parts += ["", "## Same name queued more than once (check before resubmitting)", table(["Name", "Jobs"], dups)]
+    idle = idle_gpu_rows(out["RUN"], cfg)
+    if idle:
+        parts += ["", "## Running GPU jobs not using their GPUs",
+                  table(["Job", "Name", "GPUs", "GPU use", "Site limit", "Likely fix"], idle),
+                  "Some sites cancel GPU jobs that stay idle for hours (set gpu_idle_hours with slurm_config to track "
+                  "your site's limit). Cancel only with the user's go-ahead."]
     parts += ["", f"{len(rows_wait)} other pending jobs are waiting normally (Priority/Resources/Dependency)."]
     return "\n".join(parts)
 
@@ -1501,7 +1808,6 @@ def t_priority(args, cfg):
     return "Updated.\n\n" + show()
 
 
-NUM = r"([-+]?\d*\.?\d+(?:e[-+]?\d+)?)"
 
 
 def _json_obj(line):
@@ -1564,8 +1870,20 @@ def t_progress(args, cfg):
     if proj:
         jobs = [j for j in jobs if proj.lower() in j["project"].lower()]
     rows = []
+    running = [j["id"] for j in jobs if j["state"] == "RUNNING"]
+    ngpu = {}
+    if running:
+        try:
+            for l in run("squeue -u $USER -h -t R -o '%i|%b'", cfg).splitlines():
+                i, _, b = l.partition("|")
+                ngpu[i] = sum(gpus(b).values())
+        except ClusterError:
+            pass
+    act = gpu_activity(cfg, [i for i in running if ngpu.get(i)])
     for j in jobs:
         prog = loss = val = "-"
+        a, n = act.get(j["id"]), ngpu.get(j["id"])
+        use = f"{a['now'] / n:.0f}%" if a and n else "-"
         if j["state"] == "RUNNING":
             path = job_stdout(j["id"], cfg)
             if path:
@@ -1573,8 +1891,11 @@ def t_progress(args, cfg):
                     prog, loss, val = parse_progress(run(f"tail -n 200 {shlex.quote(path)}", cfg))
                 except ClusterError:
                     pass
-        rows.append((j["name"], j["id"], prog, loss, j["state"], val))
-    return table(["Name", "Job", "Epoch/Iter", "Loss", "Status", "Latest validation"], rows)
+        rows.append((j["name"], j["id"], prog, loss, j["state"], use, val))
+    out = table(["Name", "Job", "Epoch/Iter", "Loss", "Status", "GPU use now", "Latest validation"], rows)
+    if any(a["max"] == 0 for a in act.values()):
+        out += "\nA running job has not used its GPU yet: see slurm_doctor (sites may cancel idle GPU jobs)."
+    return out
 
 
 S = lambda **p: {"type": "object", "properties": p}
@@ -1587,7 +1908,9 @@ TOOLS = {
                        gpu_scout={"type": "string", "enum": ["off", "on", "auto"]}, env_setup={"type": "string"},
                        envs={"type": "array", "items": {"type": "string"}}, scout_min_pending={"type": "integer"},
                        gpu_mem={"type": "object", "description": "GB per GPU by gres type, for types the built-in table lacks"},
-                       launch_partitions={"type": "array", "items": {"type": "string"},
+                       gpu_idle_hours={"type": "number", "description": "your site's limit for idle GPU jobs, if any "
+                                     "(e.g. 3); slurm_doctor shows the time left"},
+                     launch_partitions={"type": "array", "items": {"type": "string"},
                                           "description": "partitions slurm_plan may use besides those you used in the last 30 days"})),
     "slurm_check": (t_check, "Check that the cluster is reachable and Slurm is available.", S()),
     "slurm_queue": (t_queue, "List your jobs (running and pending), optionally for one project.",
@@ -1638,7 +1961,8 @@ TOOLS = {
                    "(finished runs of the job name, or a smoke-test job id) and finds every GPU type you can use that "
                    "is large enough, ranked by what is free on the cluster right now (totals only, never other users' "
                    "names) and your own queue waits. Returns slurm_submit arguments that submit to all fitting "
-                   "partitions at once (with --constraint when needed) plus --mem, --cpus-per-task and --time. Pass "
+                   "partitions at once (with --constraint when needed) plus --mem, --cpus-per-task and --time, the SU cost per hour "
+                   "from the partitions' billing weights, and a GPU-slice (MIG) alternative when the run fits one. Pass "
                    "gpu_mem/mem/cpus_per_task/time to override, e.g. estimates from the code when nothing was measured.",
                    S(name={"type": "string", "description": "job name whose past runs to measure"},
                      job_ids={"type": "array", "items": {"type": "string"}, "description": "e.g. the smoke-test job"},
@@ -1646,14 +1970,28 @@ TOOLS = {
                      gpu_mem={"type": "number", "description": "GB needed per GPU"}, cpus_per_task={"type": "integer"},
                      mem={"type": "string"}, time={"type": "string"}, headroom={"type": "number", "default": 0.2},
                      script={"type": "string", "description": "for a scheduler start estimate"},
-                     remote_dir={"type": "string"})),
+                     remote_dir={"type": "string"},
+                     light={"type": "boolean", "description": "inference, evaluation or a small model: GPU slices "
+                            "(MIG) may run it, so include them in the request"},
+                     max_su_per_hour={"type": "number", "description": "leave out GPU types that bill more than this"})),
+    "slurm_scaling": (t_scaling, "Before giving a run more than one GPU: compare short test runs of the same script "
+                      "at different GPU counts (e.g. 1 and 2, same per-GPU batch). Reads throughput from each job's log "
+                      "(samples/tokens per second, it/s, or step timestamps) and GPU use from accounting, and returns "
+                      "the largest GPU count that still scales at the threshold efficiency, plus a time limit when "
+                      "total_steps or total_samples is given.",
+                      {**S(job_ids={"type": "array", "items": {"type": "string"}},
+                           threshold={"type": "number", "default": 0.8},
+                           per_gpu_batch={"type": "boolean", "default": True,
+                                          "description": "each GPU keeps the same batch size (usual DDP)"},
+                           total_steps={"type": "number"}, total_samples={"type": "number"}), "required": ["job_ids"]}),
     "slurm_waits": (t_waits, "How long your jobs waited in the queue, from your own accounting history: median and "
                     "90th-percentile wait by partition and GPU type/count, and by requested time limit. Use it to choose "
                     "a GPU type or time limit that starts sooner, and to show the effect of right-sizing.",
                     S(days={"type": "integer", "default": 30})),
     "slurm_doctor": (t_doctor, "Triage: your jobs that will never start (blocked dependencies, holds, bad limits) or are "
                      "capped, jobs that ended badly (time limit with no resume queued, out of memory, failures) with the "
-                     "likely cause from the log, and job names queued twice.",
+                     "likely cause from the log, job names queued twice, and running GPU jobs that are not using "
+                     "their GPUs (sites may cancel those).",
                      S(days={"type": "integer", "default": 2}, max_failed={"type": "integer", "default": 8})),
     "slurm_cancel": (t_cancel, "Cancel specific jobs by id. Never cancels by user, name or partition.",
                      {**S(job_ids={"type": "array", "items": {"type": "string"}}), "required": ["job_ids"]}),
@@ -1664,7 +2002,7 @@ TOOLS = {
                             "lower_rest": {"type": "boolean"}, "dry_run": {"type": "boolean"}})),
 }
 READ_ONLY = {"slurm_check", "slurm_queue", "slurm_history", "slurm_tail", "slurm_progress",
-             "slurm_availability", "slurm_doctor", "slurm_efficiency"}
+             "slurm_availability", "slurm_doctor", "slurm_efficiency", "slurm_scaling", "slurm_waits", "slurm_plan"}
 
 
 # ---------------------------------------------------------------- MCP stdio
