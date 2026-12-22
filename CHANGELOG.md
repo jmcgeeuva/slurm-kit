@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.0] - 2026-12-22
+### Added
+- Code-change check. `slurm_submit` stamps each job with the commit it ran (`--comment=slurm-kit@<commit>`; Slurm keeps it in the submit line in its accounting). `slurm_plan` compares the last measured run's commit with the code about to run. If anything besides launch files and docs changed, it prints `CODE CHANGED`, and the launcher smoke-tests before the real run instead of trusting the old measurements. A replay of 880 real jobs traced most memory and GPU failures to the same command suddenly needing much more, up to 21×. That is a code or data change, and no margin absorbs it.
+- One automatic retry (`auto_retry`, default true). A job that runs out of memory is relaunched once with twice the memory that ran out. One that runs out of GPU memory gets the next GPU size up (1.5× the GPU it failed on, found from CUDA out-of-memory in its log). One that hits its time limit gets more time. `slurm_submit retry_of` refuses to retry a job that was itself a retry, unless the user asks. On the replay, one retry cut final failures from 5.3% to 2.6% (memory) and from 4.7% to 1.7% (GPU).
+### Changed
+- The memory floor after an out-of-memory run is 2× the request that ran out (was 1.5×).
+
 ## [0.15.1] - 2026-12-22
 ### Changed
 - `--time` is now the longest run × 1.5 with at least 1 hour of slack, or × 3 when run times vary (longest > 1.25 × median). Tuned with `slurm_replay` on 880 real jobs: the margins were picked on half the job names and checked on the other half. Time-limit failures fell from 3.4% to 1.0%. The limit doesn't change what a job is billed; a longer one can wait longer for backfill.

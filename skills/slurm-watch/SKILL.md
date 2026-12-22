@@ -29,6 +29,8 @@ Every `slurm_progress` answer ends with a `WATCH:` line. On a scheduled check, a
   - still only pending jobs: schedule the next one-time check from the new `WATCH: pause`;
   - nothing left: stop as above.
 
+When a check (or `slurm_doctor`) shows jobs that **ran out of memory** (`OUT_OF_MEMORY`), **ran out of GPU memory** (CUDA out of memory in the log) or **hit the time limit** with no resume job queued, and `auto_retry` is on (default), relaunch them once through `slurm-launch` with `retry_of` set to the failed job id. `slurm_plan` already gives the retry twice the memory that ran out, the next GPU size up, or more time. Tell the user in one line. A job that was itself a retry is refused by `slurm_submit`: stop and ask the user, with the cause from `slurm_doctor`.
+
 When a check (or `slurm_doctor`) shows tasks that died early because **the node ran out of memory while the job used far less than it asked for**, and `relaunch_on_node_oom` is on (default), relaunch just those tasks once through `slurm-launch` (the same submission, `array` set to the failed tasks). `slurm_plan` already raises their `--mem` to 1.4× the request that failed. Tell the user in one line. Never relaunch the same task twice for this; any other failure goes to `slurm-doctor` and the user. If `slurm_submit` refuses because recent submissions failed fast (`max_fast_failures`), stop and ask the user.
 
 Users who want updates to keep running regardless can set `slurm_config watch_auto_stop: false`. The line then always reads `continue`. `watch_recheck_minutes` (default 60) sets the pause when Slurm has no start prediction, and `watch_max_pause_hours` (default 6) caps any pause, since jobs often start before the prediction.

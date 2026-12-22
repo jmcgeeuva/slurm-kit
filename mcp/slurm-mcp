@@ -26,7 +26,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "0.15.1"
+VERSION = "0.16.0"
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 HIGH, LOW = 0, 500000
 JOBID = re.compile(r"^\d+(?:_\d+)?$")
@@ -342,10 +342,10 @@ AGENT_MODELS = ("haiku", "sonnet", "opus", "inherit")  # model for the plugin's 
 
 def t_config(args, cfg):
     keys = ("host", "account", "out_root", "workdir", "gpu_scout", "env_setup", "envs", "scout_min_pending", "gpu_mem",
-            "launch_partitions", "gpu_idle_hours", "launcher_model", "triage_model", "raw_sbatch", "raw_scancel", "max_fast_failures", "gpu_choices",
+            "launch_partitions", "gpu_idle_hours", "launcher_model", "triage_model", "raw_sbatch", "raw_scancel", "max_fast_failures", "gpu_choices", "auto_retry",
             "watch_auto_stop", "watch_recheck_minutes", "watch_max_pause_hours", "relaunch_on_node_oom", "safe_mode")
     changes = {k: v for k, v in args.items() if k in keys and v not in (None, "")}
-    for k in ("watch_auto_stop", "relaunch_on_node_oom", "safe_mode"):
+    for k in ("watch_auto_stop", "relaunch_on_node_oom", "safe_mode", "auto_retry"):
         if k in changes and not isinstance(changes[k], bool):
             changes[k] = str(changes[k]).lower() in ("true", "1", "yes", "on")
     if changes.get("gpu_scout") not in (None, "off", "on", "auto"):
@@ -524,7 +524,17 @@ def t_submit(args, cfg):
     sb = ["sbatch", "--parsable"]
     if cfg.get("account"):
         sb.append(f"--account={shlex.quote(cfg['account'])}")
-    sb.append(f"--comment={KIT_TAG}")  # marks jobs slurm-kit submitted; slurm_cancel guards them
+    # marks jobs slurm-kit submitted (slurm_cancel guards them) and records the commit they ran: Slurm keeps the
+    # submit line in its accounting, so slurm_plan can later tell whether the code changed since a measured run
+    retry_of = str(args.get("retry_of") or "").strip()
+    if retry_of:
+        if not JOBID.match(retry_of):
+            raise ClusterError("retry_of must be a job id")
+        prev = run(f"sacct -X -n -P -j {retry_of} -o SubmitLine", cfg).strip()
+        if ":retry" in prev and len(str(args.get("user_request") or "").strip()) < 8:
+            raise ClusterError(f"Refused: {retry_of} was already an automatic retry. A second retry needs the user: pass "
+                               "user_request with their words, or find the cause with slurm_doctor first.")
+    sb.append(f"--comment={KIT_TAG}@$(git rev-parse --short=12 HEAD 2>/dev/null || echo none)" + (":retry" if retry_of else ""))
     for key, flag in (("partition", "--partition"), ("gres", "--gres"), ("time", "--time"),
                       ("constraint", "--constraint"), ("job_name", "--job-name"), ("mem", "--mem"),
                       ("cpus_per_task", "--cpus-per-task")):
@@ -878,6 +888,8 @@ def read_usage(cfg, ids=None, days=7):
                      req_mem=to_gb(tres(alloc, "mem") or reqmem.rstrip("n").rstrip("c")),
                      gpus=int(tres(alloc, "gres/gpu") or 0),
                      partition=partition.split(",")[0], variant=submit_variant(submit), stdout=stdout,
+                     commit=(re.search(r"--comment=" + KIT_TAG + r"@([0-9a-f]{7,40})", submit) or [None, None])[1],
+                     retry=":retry" in submit,
                      task=base.split("_", 1)[1] if "_" in base and base.split("_", 1)[1].isdigit() else None,
                      gtype=(re.search(r"gres/gpu:([\w.-]+)=", alloc or "") or [None, None])[1])
         rss = to_gb(maxrss) or to_gb(tres(usage, "mem") or "")
@@ -1518,8 +1530,8 @@ def measured_need(jobs, name, ids, headroom):
                                 "margins are wider; if this name covers different work, give each its own job name")
         need["mem"] = max(peak * (1 + hr), peak + 2)
         need["margin"] = hr
-        if ooms:
-            need["mem"] = max(need["mem"], max(j["req_mem"] or 0 for j in ooms) * 1.5)
+        if ooms:  # one automatic retry gets twice the memory that ran out
+            need["mem"] = max(need["mem"], max(j["req_mem"] or 0 for j in ooms) * 2)
     if busy:
         need["cpus"] = cpus_for(pct(busy, 0.9), gpu=ngpu > 0)
         more = cpu_starved(runs, need["cpus"])
@@ -1592,6 +1604,58 @@ def cpu_starved(runs, c):
         return n, (f"runs at {c} CPU{'s' if c > 1 else ''} took {statistics.median(ratios):.1f}× as long as runs of "
                    f"the same tasks with more CPUs: --cpus-per-task {n}")
     return None
+
+
+def code_changed(jobs, name, rdir, cfg):
+    """If the measured runs were stamped with a commit and the code to run now differs in more than launch files,
+    say so: memory and time from before may not hold. None when unknown or unchanged."""
+    stamped = [j for j in jobs.values() if j.get("commit") and (not name or j.get("name") == name)
+               and j["state"] in ("COMPLETED", "TIMEOUT")]
+    if not stamped or not rdir:
+        return None
+    last = max(stamped, key=lambda j: int(j["id"].split("_")[0]))["commit"]
+    ex = " ".join(f"':(exclude){g}'" for g in ("*.sbatch", "*.slurm", "*.sh", "*.md", ".slurm-kit", ".gitignore"))
+    try:
+        out = run(f"{cd_cmd(rdir)} && git fetch -q 2>/dev/null; t=$(git rev-parse --verify -q @{{u}} || git rev-parse HEAD); "
+                  f"echo \"$t\"; git diff --shortstat {shlex.quote(last)} \"$t\" -- . {ex} 2>/dev/null; true", cfg, timeout=60)
+    except ClusterError:
+        return None
+    lines = [l.strip() for l in out.splitlines() if l.strip()]
+    if len(lines) < 2 or lines[0].startswith(last):
+        return None
+    return (f"the code changed since the last measured run ({last[:7]} → {lines[0][:7]}: {lines[1]}). Its memory and "
+            "time may differ: run a smoke test first (slurm-launch does), or ask the user whether the change matters")
+
+
+def gpu_oom_floor(jobs, name, cfg):
+    """(GB, note) when a recent run of this job died with CUDA out of memory: the next run needs a larger GPU than
+    the one it had, so ask for 1.5× that GPU's memory (the next size up)."""
+    fails = [j for j in jobs.values() if j.get("state") == "FAILED" and j.get("stdout") and j.get("gpus")
+             and (not name or j.get("name") == name)]
+    fails = sorted(fails, key=lambda j: int(j["id"].split("_")[0]))[-8:]
+    if not fails:
+        return None
+    cmds = []
+    for k, j in enumerate(fails):
+        base, _, task = j["id"].partition("_")
+        path = (j["stdout"].replace("%j", j["id"]).replace("%A", base).replace("%a", task)
+                .replace("%x", j.get("name", "")).replace("%u", "$USER").replace("%%", "%"))
+        cmds.append(f'echo ==G{k}; grep -m1 -E "CUDA out of memory|OutOfMemoryError" "{path}" 2>/dev/null')
+    try:
+        sec = sections(run("; ".join(cmds) + "; true", cfg, timeout=60))
+    except ClusterError:
+        return None
+    hit = [j for k, j in enumerate(fails) if sec.get(f"G{k}")]
+    pt = cluster_gpu_types(cfg) if any(not j.get("gtype") for j in hit) else {}
+    def gtype(j):
+        ts = sorted(pt.get(j.get("partition") or "", ()))
+        return j.get("gtype") or (ts[0] if len(ts) == 1 else None)
+    sizes = [gpu_mem_gb(gtype(j), cfg, j.get("partition")) for j in hit if gtype(j)]
+    sizes = [x for x in sizes if x]
+    if not sizes:
+        return None
+    return max(sizes) * 1.5, (f"{len(hit)} recent run(s) ran out of GPU memory on {max(sizes):.0f}G GPUs; asking for "
+                              f"at least {max(sizes) * 1.5:.0f}G (the next size up)")
 
 
 def alloc_fail_floors(jobs, cfg):
@@ -1707,6 +1771,14 @@ def t_plan(args, cfg):
             jobs = {k: j for k, j in jobs.items() if j.get("task") is None or j["task"] in want}
         need = measured_need(jobs, name, ids, headroom) or {}
         floors = alloc_fail_floors(jobs, cfg) if need else {}
+        if need:
+            gfl = gpu_oom_floor(jobs, name, cfg)
+            if gfl:
+                need["gpu_mem"] = max(need.get("gpu_mem") or 0, gfl[0])
+                need["gpu_oom_note"] = gfl[1]
+            cc = code_changed(jobs, name, args.get("remote_dir"), cfg)
+            if cc:
+                need["code_note"] = cc
         if floors and need.get("mem"):
             need["mem"] = max(need["mem"], max(floors.values()))
             need["alloc_note"] = (f"{len(floors)} run(s) died early because the node ran out of memory while using far "
@@ -1748,7 +1820,9 @@ def t_plan(args, cfg):
                     .replace(", about one busy core (single-threaded)", ", 1 busy core + 1 (safe mode)")
                     .replace(", 90th pct busy cores × 1.5", ", 90th pct busy cores × 1.5, then × 1.5 (safe mode)")
                     .replace("peak + 5% (at least + 2G)", "peak + 5% (at least + 2G), + 15% (safe mode)"))
-    for k in ("time_note", "util_note", "alloc_note", "cpu_note", "var_note"):
+    if need.get("code_note"):
+        lines.append("CODE CHANGED: " + need["code_note"])
+    for k in ("time_note", "util_note", "alloc_note", "cpu_note", "var_note", "gpu_oom_note"):
         if need.get(k):
             lines.append(f"Note: {need[k]}.")
     if safe_note:
@@ -2545,7 +2619,7 @@ def t_cancel(args, cfg):
     except ClusterError:
         q = ""
     guarded = sorted({l.split("|")[0] for l in q.splitlines()
-                      if l.count("|") >= 2 and l.split("|")[1].strip() == KIT_TAG and "DependencyNeverSatisfied" not in l})
+                      if l.count("|") >= 2 and l.split("|")[1].strip().startswith(KIT_TAG) and "DependencyNeverSatisfied" not in l})
     if guarded and len(why) < 8:
         raise ClusterError(
             "Refused: slurm-kit submitted " + ", ".join(guarded) + ", sized from measurements. Cancel it only when the "
@@ -2748,6 +2822,8 @@ TOOLS = {
                                      "slurm-launcher agent (default haiku); inherit = same as the main session"},
                      triage_model={"type": "string", "enum": list(AGENT_MODELS), "description": "model for the "
                                    "slurm-triage agent (default haiku)"},
+                     auto_retry={"type": "boolean", "description": "retry a job once when it runs out of memory, GPU "
+                                 "memory or time, with twice the memory, the next GPU size or more time (default true)"},
                      max_fast_failures={"type": "integer", "description": "slurm_submit refuses a job after this many "
                                         "submissions in a row failed within 10 minutes, until the user asks for it "
                                         "(default 2; 0 turns the limit off)"},
@@ -2796,6 +2872,8 @@ TOOLS = {
                      "when the job could land on a GPU type with no working environment.",
                      {**S(user_request={"type": "string", "description": "the user's own words asking to submit "
                                          "even though recent submissions of this job failed fast"},
+                          retry_of={"type": "string", "description": "the failed job this submission retries; a job "
+                                    "that was itself a retry is refused without user_request (one automatic retry)"},
                           script={"type": "string"}, remote_dir={"type": "string"},
                           script_args={"type": "array", "items": {"type": "string"}},
                           partition={"type": "string"}, gres={"type": "string", "description": "e.g. gpu:a100:1"},
