@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.10.0] - 2026-12-22
+### Changed
+- Single-threaded jobs get 1 CPU: when the 90th-percentile busy cores is at most 1.15 (1.35 for GPU jobs, where the GPU does the work), `slurm_plan` and `slurm_efficiency` request 1 CPU instead of rounding 1.05 × 1.5 up to 2.
+- Memory margin × 1.1 instead of × 1.2 for jobs measured 10+ times whose largest peak is within 10% of the 90th percentile.
+- `slurm_plan by_task` prints ready `slurm_submit` arguments for each group, and the launcher submits one array per group.
+### Fixed
+- `by_task` grouping picked the first split that beat the previous one by 5% instead of the best split, which could put a small task in the large group.
+
 ## [0.9.0] - 2026-12-22
 ### Added
 - `slurm_plan` measures only past runs of the same submission when given `script` with `script_args`/`export` (read from sacct's SubmitLine), so a sweep is sized from that sweep and not from every job sharing its name.

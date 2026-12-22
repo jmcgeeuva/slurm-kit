@@ -26,7 +26,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 HIGH, LOW = 0, 500000
 JOBID = re.compile(r"^\d+(?:_\d+)?$")
@@ -675,6 +675,23 @@ def su_per_hour(weights, cpus, mem_gb, ngpu, gtype):
 GPU_MARGIN = 0.05  # measured GPU memory peaks are high-water marks; a CUDA OOM fails at once, not silently
 
 
+def cpus_for(busy_p90, gpu=False):
+    """--cpus-per-task from the 90th-percentile busy cores. Single-threaded code (about one busy core) gets 1:
+    rounding 1.05 cores × 1.5 up to 2 would leave half the request idle; a brief burst above one core only slows it
+    slightly under the cgroup limit. GPU jobs tolerate a larger burst (up to 1.35 cores), since the GPU does the work."""
+    if busy_p90 <= (1.35 if gpu else 1.15):
+        return 1
+    return max(1, -(-int(busy_p90 * 1.5 * 100) // 100))
+
+
+def mem_margin(peaks, headroom, default=0.2):
+    """Memory headroom: the default × 1.2, or × 1.1 for a job measured 10+ times whose largest peak is no outlier
+    (within 10% of the 90th percentile), since its peak is well known."""
+    if headroom == default and len(peaks) >= 10 and max(peaks) <= 1.1 * pct(sorted(peaks), 0.9):
+        return 0.1
+    return headroom
+
+
 def gpu_need(peak):
     return max(peak * (1 + GPU_MARGIN), peak + 2)
 
@@ -901,7 +918,7 @@ def t_efficiency(args, cfg):
         ce = pct(cpu_eff, 0.9) if cpu_eff else None
         rec_cpu = cpus
         if ce is not None and cpus > 1 and ce < 0.6:
-            rec_cpu = max(1, -(-int(cpus * ce * 1.5 * 100) // 100))
+            rec_cpu = min(cpus, cpus_for(cpus * ce, gpu=ngpu > 0))
         rmem = re.match(r"^(\d+)G$", rec_mem)
         for j in ok:
             h = j["elapsed"] / 3600
@@ -980,7 +997,7 @@ def t_efficiency(args, cfg):
             "→ --cpus-per-task", "Longest / limit", "→ --time", "GPU used (peak mem, util)", "→ --gres", "Confidence"]
     return ("Totals: " + "; ".join(summary) + ".\n\n" + table(head, rows) +
             f"\n\nSized as: --mem = largest peak × {1 + headroom:.1f} (at least peak + 2G); --cpus-per-task from the "
-            "90th-percentile CPU use × 1.5; --time = longest run × 1.5, rounded up to 15 min. GPU memory/utilization "
+            "90th-percentile CPU use × 1.5 (1 when the job uses about one core); --time = longest run × 1.5, rounded up to 15 min. GPU memory/utilization "
             "are high-water marks; → --gres = of the partitions and GPU types you have used, the one whose memory holds the peak + 5% (at "
             "least peak + 2G), preferring the fastest-starting wait range for you (≤15 min, ≤1 h, ≤4 h; from at least 3 of "
             "your jobs) and then the smallest such GPU; interactive/debug partitions only if the job already used them; "
@@ -1230,11 +1247,13 @@ def measured_need(jobs, name, ids, headroom):
     need = {"runs": len(runs), "gpus": ngpu, "source": f"{len(runs)} run(s) of {runs[0]['name']}" if not ids
             else "smoke test " + ", ".join(sorted(j["id"] for j in runs))}
     if peak:
-        need["mem"] = max(peak * (1 + headroom), peak + 2)
+        hr = mem_margin([j["rss"] for j in runs if j["rss"]], headroom)
+        need["mem"] = max(peak * (1 + hr), peak + 2)
+        need["margin"] = hr
         if ooms:
             need["mem"] = max(need["mem"], max(j["req_mem"] or 0 for j in ooms) * 1.5)
     if busy:
-        need["cpus"] = max(1, -(-int(pct(busy, 0.9) * 1.5 * 100) // 100))
+        need["cpus"] = cpus_for(pct(busy, 0.9), gpu=ngpu > 0)
     if gpumem:
         need["gpu_mem"] = gpu_need(gpumem)
     utils = [j["gpuutil"] / max(j["gpus"], 1) for j in runs if j.get("gpuutil") is not None and j["gpus"]]
@@ -1267,7 +1286,8 @@ def task_groups(jobs, headroom, max_groups=3):
     per.sort()
     n = len(per)
     cost = lambda a, b: per[b - 1][0] * sum(x[3] for x in per[a:b])  # GB-seconds if per[a:b] all get the max
-    best = (cost(0, n), [(0, n)])
+    one = cost(0, n)
+    best = (one, [(0, n)])
     for k in range(2, max_groups + 1):
         def splits(start, left):
             if left == 1:
@@ -1276,10 +1296,9 @@ def task_groups(jobs, headroom, max_groups=3):
             for cut in range(start + 1, n - left + 2):
                 for rest in splits(cut, left - 1):
                     yield [(start, cut)] + rest
-        for parts in splits(0, k):
-            c = sum(cost(a, b) for a, b in parts)
-            if c < best[0] * 0.95:  # another group must save at least 5%
-                best = (c, parts)
+        top = min(((sum(cost(a, b) for a, b in parts), parts) for parts in splits(0, k)), key=lambda x: x[0])
+        if top[0] < best[0] * 0.95:  # each extra group must save at least 5% more
+            best = top
     groups = []
     for a, b in best[1]:
         chunk = per[a:b]
@@ -1288,7 +1307,6 @@ def task_groups(jobs, headroom, max_groups=3):
                        "cpus": max(x[2].get("cpus") or 1 for x in chunk),
                        "gpu_mem": max((x[2].get("gpu_mem") or 0) for x in chunk) or None,
                        "time": max((x[2].get("time") or 0) for x in chunk) or None})
-    one = cost(0, n)
     return {"groups": groups, "saving": 1 - best[0] / one if one else 0}
 
 
@@ -1329,9 +1347,9 @@ def t_plan(args, cfg):
                  ("GPU memory per GPU", f"≥ {gmem:.0f}G" if gmem else "unknown (any GPU)",
                   "given" if "gpu_mem" in given else (src + ", peak + 5% (at least + 2G)" if gmem else "-")),
                  ("--cpus-per-task", cpus or "script/default", "given" if "cpus_per_task" in given else
-                  (src + ", 90th pct busy cores × 1.5" if cpus else "-")),
+                  (src + (", about one busy core (single-threaded)" if cpus == 1 else ", 90th pct busy cores × 1.5") if cpus else "-")),
                  ("--mem", f"{mem:.0f}G" if mem else "script/default", "given" if "mem" in given else
-                  (src + f", peak × {1 + headroom:.1f}" if mem else "-")),
+                  (src + f", peak × {1 + need.get('margin', headroom):.1f}" if mem else "-")),
                  ("--time", fmt_time(tsec) if tsec else "script/default", "given" if "time" in given else
                   (src + ", longest × 1.5" if tsec else "-"))])]
     for k in ("time_note", "util_note"):
@@ -1339,8 +1357,9 @@ def t_plan(args, cfg):
             lines.append(f"Note: {need[k]}.")
     if variant and not need:
         lines.append("No past runs with this script, these arguments and these environment variables.")
+    task_plan = None
     if args.get("by_task"):
-        tg = task_groups(jobs, headroom) if jobs else None
+        tg = task_plan = task_groups(jobs, headroom) if jobs else None
         if not tg:
             lines.append("Per-task sizing: needs past runs of at least two array tasks of this same script, arguments "
                          "and environment variables; sizing the whole array as one.")
@@ -1352,9 +1371,7 @@ def t_plan(args, cfg):
                       table(["Tasks (array)", "Runs", "Peak mem", "→ --mem", "→ GPU mem", "→ CPUs", "→ --time"], rows),
                       (f"Requests ≈{tg['saving'] * 100:.0f}% less memory over time than sizing every task for the largest. "
                        if tg["saving"] >= 0.05 else "") +
-                      "Submit each row as its own array: call slurm_plan with that row's gpu_mem, mem, cpus_per_task and "
-                      "time, then slurm_submit with its arguments and array set to the row's tasks. Tasks with no past "
-                      "run go in the last row."]
+                      "Submit each row as its own array, with the arguments under \"Per-task request\" below."]
     if not need and not given:
         lines.append("No measurements: run a smoke test first (slurm-launch skill) or pass gpu_mem/mem/cpus_per_task "
                      "estimated from the code.")
@@ -1545,6 +1562,15 @@ def t_plan(args, cfg):
                "soonest for you)." if rows[0][7] is not None else ". Nothing fits on a node right now; it will start on "
                "the first that frees up."),
               "slurm_submit arguments: " + json.dumps(sub_args)]
+    if task_plan:
+        lines += ["", "## Per-task request (submit these instead of the one above: one array per row)"]
+        for g in task_plan["groups"]:
+            ga = dict(sub_args, array=array_spec(g["tasks"]), mem=f"{-(-g['mem'] // 1):.0f}G", cpus_per_task=g["cpus"])
+            if g["time"]:
+                ga["time"] = fmt_time(g["time"])
+            lines.append("slurm_submit arguments: " + json.dumps(ga))
+        lines.append("Each row also needs the script, remote_dir, script_args and export. Tasks with no past run go "
+                     "in the row with the most memory.")
     costs = sorted(x[5]["cost"] for x in rows if x[5]["cost"] is not None)
     if costs:
         span = f"≈{costs[0]:.0f}" + (f"–{costs[-1]:.0f}" if costs[-1] > costs[0] * 1.1 else "")
