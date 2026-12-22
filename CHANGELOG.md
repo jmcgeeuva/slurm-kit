@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.0] - 2026-12-22
+### Added
+- `slurm_replay`: replays your finished jobs, sizing each only from the earlier runs of the same submission, and compares the result with what you requested. It reports memory and CPU efficiency, GB-hours and core-hours, and how many jobs the replayed request would have failed (out of memory, time limit, GPU memory). It can also replay safe mode. Reruns of a job name with new arguments count as unmeasured: slurm-kit smoke-tests those instead of sizing them from other runs. Totals only.
+### Changed
+- Job names whose runs vary a lot get wider margins. If peak memory varies more than 1.5× across runs, the margin is × 1.5. If GPU memory varies more than 1.3×, GPU memory is + 25%. If run time varies more than 1.5×, the time limit is twice the longest run.
+- `slurm_plan array: "10,11"` sizes just those tasks from their own past runs, so relaunching part of an array no longer gets the whole sweep's sizes. The launcher passes `array` for arrays and relaunches.
+
 ## [0.14.1] - 2026-12-22
 ### Fixed
 - One CPU is no longer forced on tasks that are faster with more. When a task's runs at N CPUs took ≥ 1.2× as long as its runs with more CPUs, `slurm_plan` requests the smallest CPU count that was faster. CPU usage alone couldn't show this: in a real sweep, tasks at 1 CPU used only 0.4–0.9 of it, yet took 1.6–3× as long as with 2–4 CPUs, and two of them hit their time limit.

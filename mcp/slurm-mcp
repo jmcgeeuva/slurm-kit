@@ -26,7 +26,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "0.14.1"
+VERSION = "0.15.0"
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 HIGH, LOW = 0, 500000
 JOBID = re.compile(r"^\d+(?:_\d+)?$")
@@ -891,6 +891,153 @@ def read_usage(cfg, ids=None, days=7):
     return jobs
 
 
+GPU_TIERS = (10, 16, 20, 24, 32, 40, 48, 80, 94, 96, 141, 180, 192)  # common GPU and MIG-slice memory sizes, GB
+
+
+def replay(jobs, min_prior=3, headroom=0.2, safe=False):
+    """Size each finished job from only the runs of the same job name that came before it, as slurm_plan would have,
+    and compare with what it really used and requested. Returns one record per replayed job."""
+    def order(j):
+        b, _, t = j["id"].partition("_")
+        return int(b), int(t) if t.isdigit() else -1
+    by = defaultdict(list)
+    for j in jobs.values():
+        if j.get("name") and j.get("elapsed") is not None and "_[" not in j["id"]:
+            by[j["name"]].append(j)
+    recs, unmeasured = [], []
+    for name, runs in by.items():
+        runs.sort(key=order)
+        for j in runs:
+            if j["state"] != "COMPLETED" or (j.get("elapsed") or 0) < 60 or not j.get("rss") or not j.get("req_mem"):
+                continue
+            b = order(j)[0]
+            earlier = [r for r in runs if order(r)[0] < b]
+            done = [r for r in earlier if r["state"] in ("COMPLETED", "TIMEOUT")]
+            same = [r for r in done if r.get("variant") == j.get("variant")]
+            # like slurm_plan given the script and arguments: only runs of this same submission count; a new
+            # variant is unmeasured, so slurm-kit would smoke-test it first instead of sizing it from other variants
+            pool = same if j.get("variant") else done
+            matched = bool(j.get("variant"))
+            if j.get("task") is not None:
+                pt = [r for r in pool if r.get("task") == j["task"]]
+                if len(pt) >= 2:
+                    pool = pt
+            if len(pool) < min_prior:
+                if len(done) >= min_prior:
+                    unmeasured.append(name)
+                continue
+            ctx = {r["id"]: r for r in pool}
+            ctx.update({r["id"]: r for r in earlier if r["state"] == "OUT_OF_MEMORY"})
+            need = measured_need(ctx, name, [], 0.5 if safe else headroom) or {}
+            if not need.get("mem"):
+                continue
+            if safe:  # same transforms as slurm_plan safe: true
+                need["mem"] = max(need["mem"], need.get("peak", 0) + 4)
+                need["cpus"] = safe_cpus(need.get("cpus"))
+                need["gpu_mem"] = need["gpu_mem"] * 1.15 if need.get("gpu_mem") else None
+                need["time"] = need["time"] * 4 / 3 if need.get("time") else None
+            if need.get("gpu_mem"):  # the job gets a whole GPU of at least this size
+                need["gpu_mem"] = next((t for t in GPU_TIERS if t >= need["gpu_mem"]), need["gpu_mem"])
+            el = j["elapsed"]
+            recs.append({
+                "name": name, "gpu": bool(j.get("gpus")), "el": el, "matched": matched,
+                "has_variant": bool(j.get("variant")),
+                "rss": j["rss"], "busy": (j.get("cpu_used") or 0) / el, "gpumem": j["gpumem"] / max(j.get("gpus") or 1, 1),
+                "req_mem": j["req_mem"], "req_cpus": j.get("cpus") or 1, "limit": j.get("limit") or 0,
+                "kit_mem": need["mem"], "kit_cpus": need.get("cpus") or (j.get("cpus") or 1),
+                "kit_time": need.get("time") or 0, "kit_gpu_mem": need.get("gpu_mem")})
+    replay.unmeasured = len(unmeasured)
+    return recs
+
+
+def replay_failed(jobs, min_prior=3, headroom=0.2):
+    """Jobs that really ran out of memory or time: would the replayed request have been larger than theirs?"""
+    out = {"oom": 0, "oom_more": 0, "timeout": 0, "timeout_more": 0}
+    by = defaultdict(list)
+    for j in jobs.values():
+        if j.get("name") and "_[" not in j["id"]:
+            by[j["name"]].append(j)
+    for name, runs in by.items():
+        runs.sort(key=lambda r: int(r["id"].split("_")[0]))
+        for j in runs:
+            if j["state"] not in ("OUT_OF_MEMORY", "TIMEOUT"):
+                continue
+            b = int(j["id"].split("_")[0])
+            earlier = {r["id"]: r for r in runs if int(r["id"].split("_")[0]) < b}
+            if sum(r["state"] in ("COMPLETED", "TIMEOUT") for r in earlier.values()) < min_prior:
+                continue
+            need = measured_need(earlier, name, [], headroom) or {}
+            if j["state"] == "OUT_OF_MEMORY" and need.get("mem"):
+                out["oom"] += 1
+                out["oom_more"] += need["mem"] > (j.get("req_mem") or 0)
+            if j["state"] == "TIMEOUT" and need.get("time"):
+                out["timeout"] += 1
+                out["timeout_more"] += need["time"] > (j.get("limit") or 0)
+    return out
+
+
+def t_replay(args, cfg):
+    days = int(args.get("days", 90))
+    jobs = read_usage(cfg, None, days)
+    safe = bool(args.get("safe"))
+    recs = replay(jobs, int(args.get("min_prior", 3)), safe=safe)
+    if not recs:
+        return f"No finished jobs in the last {days} days had {args.get('min_prior', 3)}+ earlier runs of the same name to size from."
+    fails = replay_failed(jobs, int(args.get("min_prior", 3)))
+
+    def summary(rs):
+        n = len(rs)
+        gbh_used = sum(r["rss"] * r["el"] for r in rs) / 3600
+        gbh_req = sum(r["req_mem"] * r["el"] for r in rs) / 3600
+        gbh_kit = sum(r["kit_mem"] * r["el"] for r in rs) / 3600
+        ch_used = sum(min(r["busy"], r["req_cpus"]) * r["el"] for r in rs) / 3600
+        ch_req = sum(r["req_cpus"] * r["el"] for r in rs) / 3600
+        ch_kit = sum(r["kit_cpus"] * r["el"] for r in rs) / 3600
+        med = lambda xs: f"{statistics.median(xs) * 100:.0f}%" if xs else "-"
+        oom = sum(r["rss"] > r["kit_mem"] for r in rs)
+        slow = sum(r["busy"] > r["kit_cpus"] * 1.25 for r in rs)
+        late = sum(r["kit_time"] and r["el"] > r["kit_time"] for r in rs)
+        g = [r for r in rs if r["gpu"] and r["kit_gpu_mem"] and r["gpumem"]]
+        goom = sum(r["gpumem"] > r["kit_gpu_mem"] for r in g)
+        pct = lambda k, m: f"{k} ({k / m * 100:.1f}%)" if m else "-"
+        return [
+            ("Jobs replayed", n, n),
+            ("Memory efficiency, median per job", med([min(1, r["rss"] / r["req_mem"]) for r in rs]),
+             med([min(1, r["rss"] / r["kit_mem"]) for r in rs])),
+            ("Memory used / requested, GB-hours", f"{gbh_used / gbh_req * 100:.0f}% of {gbh_req:,.0f}",
+             f"{min(gbh_used, gbh_kit) / gbh_kit * 100:.0f}% of {gbh_kit:,.0f}"),
+            ("CPU efficiency, median per job", med([min(1, r["busy"] / r["req_cpus"]) for r in rs]),
+             med([min(1, r["busy"] / r["kit_cpus"]) for r in rs])),
+            ("Core-hours requested", f"{ch_req:,.0f} ({ch_used / ch_req * 100:.0f}% used)", f"{ch_kit:,.0f}"),
+            ("Would run out of memory (peak > request)", "0 (these completed)", pct(oom, n)),
+            ("Would hit the time limit", "0 (these completed)", pct(late, n)),
+            ("Would run out of GPU memory (peak > smallest GPU allowed)", "0 (these completed)", pct(goom, len(g))),
+            ("Busy cores > 1.25 × CPUs requested (may run slower)", "-", pct(slow, n))]
+    real = [j for j in jobs.values() if j.get("name") and "_[" not in j["id"] and j["state"] in
+            ("COMPLETED", "OUT_OF_MEMORY", "TIMEOUT", "FAILED")]
+    rf = sum(j["state"] in ("OUT_OF_MEMORY", "TIMEOUT") for j in real)
+    out = [f"## Replay{' (safe mode)' if safe else ''}: your finished jobs from the last {days} days, each sized only "
+           "from the runs before it",
+           f"For reference, {rf} of your {len(real)} finished jobs in this period ({rf / max(len(real), 1) * 100:.1f}%) "
+           "really ran out of memory or time.",
+           f"{len(recs)} completed jobs across {len({r['name'] for r in recs})} job names (totals only, no names). "
+           f"Another {getattr(replay, 'unmeasured', 0)} reused a job name with new arguments or settings: slurm-kit "
+           "treats those as unmeasured and smoke-tests them first, so they aren't sized here.", ""]
+    for label, rs in (("All", recs), ("GPU jobs", [r for r in recs if r["gpu"]]), ("CPU-only jobs", [r for r in recs if not r["gpu"]])):
+        if rs:
+            out += [f"### {label}", table(["", "What was requested", "slurm-kit would have requested"], summary(rs)), ""]
+    out += ["### Jobs that really failed for lack of memory or time",
+            f"- Out of memory: {fails['oom']} with enough history; slurm-kit would have asked for more memory for "
+            f"{fails['oom_more']} of them.",
+            f"- Time limit: {fails['timeout']} with enough history; slurm-kit would have asked for more time for "
+            f"{fails['timeout_more']} of them.",
+            "",
+            "Limits: this replays sizing only (not where jobs land or queue waits), and assumes each job would use the "
+            "same memory and CPU time with the replayed request. Jobs given fewer CPUs can run slower; the 'may run "
+            "slower' row counts those at risk. Memory floors from node out-of-memory failures are not replayed."]
+    return "\n".join(out)
+
+
 def t_efficiency(args, cfg):
     days = int(args.get("days", 7))
     headroom = float(args.get("headroom", 0.2))
@@ -1362,7 +1509,13 @@ def measured_need(jobs, name, ids, headroom):
             else "smoke test " + ", ".join(sorted(j["id"] for j in runs))}
     if peak:
         need["peak"] = peak
-        hr = mem_margin([j["rss"] for j in runs if j["rss"]], headroom)
+        peaks = [j["rss"] for j in runs if j["rss"]]
+        hr = mem_margin(peaks, headroom)
+        # runs that vary a lot (often one job name used for different work) get a wider margin
+        if len(peaks) >= 3 and max(peaks) > 1.5 * statistics.median(peaks):
+            hr = max(hr, 0.5)
+            need["var_note"] = (f"peak memory varies {max(peaks) / statistics.median(peaks):.1f}× across runs, so the "
+                                "margins are wider; if this name covers different work, give each its own job name")
         need["mem"] = max(peak * (1 + hr), peak + 2)
         need["margin"] = hr
         if ooms:
@@ -1375,6 +1528,9 @@ def measured_need(jobs, name, ids, headroom):
 
     if gpumem:
         need["gpu_mem"] = gpu_need(gpumem)
+        gms = [j["gpumem"] / max(j["gpus"], 1) for j in runs if j.get("gpumem")]
+        if len(gms) >= 3 and max(gms) > 1.3 * statistics.median(gms):
+            need["gpu_mem"] = max(need["gpu_mem"], gpumem * 1.25)
     utils = [j["gpuutil"] / max(j["gpus"], 1) for j in runs if j.get("gpuutil") is not None and j["gpus"]]
     if utils and max(utils) < 10:
         need["util_note"] = (f"the measured runs barely used the GPU (≤{max(utils):.0f}% per GPU): check that the "
@@ -1386,8 +1542,12 @@ def measured_need(jobs, name, ids, headroom):
         # time from runs with the CPU count being requested (fewer CPUs can mean slower runs), when there are some
         c = need.get("cpus")
         same = [j for j in runs if c and j.get("cpus") == c]
-        longest = max(j["elapsed"] for j in (same if len(same) >= 2 else runs))
+        pool = same if len(same) >= 2 else runs
+        longest = max(j["elapsed"] for j in pool)
         need["time"] = max(longest * 1.5, longest + 15 * 60)  # at least 15 min of slack: one slow run fits
+        els = [j["elapsed"] for j in pool]
+        if len(els) >= 3 and longest > 1.5 * statistics.median(els):
+            need["time"] = max(need["time"], longest * 2)
     return need
 
 
@@ -1535,6 +1695,14 @@ def t_plan(args, cfg):
         if args.get("script") and (args.get("script_args") or args.get("export") or args.get("by_task")):
             variant = submit_variant(None, args["script"], args.get("script_args"), args.get("export"))
             jobs = {k: j for k, j in jobs.items() if j.get("variant") == variant and (not name or j.get("name") == name)}
+        if args.get("array"):
+            args["by_task"] = True  # an array (or a few of its tasks) is sized task by task where tasks have history
+            want = set()
+            for part in re.sub(r"%\d+$", "", str(args["array"])).split(","):
+                a, _, b = part.partition("-")
+                if a.isdigit():
+                    want |= set(map(str, range(int(a), int(b or a) + 1)))
+            jobs = {k: j for k, j in jobs.items() if j.get("task") is None or j["task"] in want}
         need = measured_need(jobs, name, ids, headroom) or {}
         floors = alloc_fail_floors(jobs, cfg) if need else {}
         if floors and need.get("mem"):
@@ -1578,7 +1746,7 @@ def t_plan(args, cfg):
                     .replace(", about one busy core (single-threaded)", ", 1 busy core + 1 (safe mode)")
                     .replace(", 90th pct busy cores × 1.5", ", 90th pct busy cores × 1.5, then × 1.5 (safe mode)")
                     .replace("peak + 5% (at least + 2G)", "peak + 5% (at least + 2G), + 15% (safe mode)"))
-    for k in ("time_note", "util_note", "alloc_note", "cpu_note"):
+    for k in ("time_note", "util_note", "alloc_note", "cpu_note", "var_note"):
         if need.get(k):
             lines.append(f"Note: {need[k]}.")
     if safe_note:
@@ -2674,6 +2842,8 @@ TOOLS = {
                      days={"type": "integer", "default": 90}, gpus={"type": "integer"},
                      gpu_mem={"type": "number", "description": "GB needed per GPU"}, cpus_per_task={"type": "integer"},
                      mem={"type": "string"}, time={"type": "string"}, headroom={"type": "number", "default": 0.2},
+                     array={"type": "string", "description": "the array spec this run submits (e.g. 0-11 or 10,11): "
+                            "sizes those tasks from their own past runs"},
                      safe={"type": "boolean", "description": "safe mode: more memory, CPUs, GPU memory and time than "
                            "the measurements need, for a run that must not fail and can wait (default: config safe_mode)"},
                      script={"type": "string", "description": "for a scheduler start estimate; with script_args/export, "
@@ -2710,6 +2880,11 @@ TOOLS = {
                      "likely cause from the log, job names queued twice, and running GPU jobs that are not using "
                      "their GPUs (sites may cancel those).",
                      S(days={"type": "integer", "default": 2}, max_failed={"type": "integer", "default": 8})),
+    "slurm_replay": (t_replay, "How much slurm-kit would have saved: replays your finished jobs from the last N days, "
+                     "sizing each only from the runs of the same job name before it, and compares memory, CPU and time "
+                     "requests and the failures they would have caused with what you really requested. Totals only.",
+                     S(days={"type": "integer", "default": 90}, min_prior={"type": "integer", "default": 3},
+                       safe={"type": "boolean", "description": "replay with safe-mode sizing"})),
     "slurm_cancel": (t_cancel, "Cancel specific jobs by id. Never cancels by user, name or partition. Jobs that "
                      "slurm-kit submitted are cancelled only with user_request: the user's own words asking for it.",
                      {**S(job_ids={"type": "array", "items": {"type": "string"}},
@@ -2722,7 +2897,7 @@ TOOLS = {
                             "lower": {"type": "array", "items": {"type": "string"}},
                             "lower_rest": {"type": "boolean"}, "dry_run": {"type": "boolean"}})),
 }
-READ_ONLY = {"slurm_check", "slurm_queue", "slurm_history", "slurm_tail", "slurm_progress",
+READ_ONLY = {"slurm_replay", "slurm_check", "slurm_queue", "slurm_history", "slurm_tail", "slurm_progress",
              "slurm_availability", "slurm_doctor", "slurm_efficiency", "slurm_scaling", "slurm_waits", "slurm_plan", "slurm_su"}
 
 
