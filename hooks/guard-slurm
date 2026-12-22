@@ -4,12 +4,15 @@
 Denies
   - mass cancels: scancel by user/name/partition/state/account with no job ids
   - recursive deletes of a scratch or home root (rm -rf /scratch/$USER, rm -rf ~)
+  - raw sbatch (not --test-only), pointing the agent to slurm-launch / slurm_submit instead,
+    unless the config says raw_sbatch: "allow"
 Everything else gets no opinion, so the client's normal permission flow applies.
 
 Reads one PreToolUse event (Agent Plugins 1.1) on stdin.
 --format claude-code writes Claude Code's hook output instead.
 """
 import json
+import os
 import re
 import shlex
 import sys
@@ -54,6 +57,38 @@ def scancel_problem(segment):
     return None
 
 
+def raw_sbatch_allowed():
+    for p in (os.environ.get("SLURM_KIT_CONFIG"),
+              os.environ.get("PLUGIN_DATA") and os.path.join(os.environ["PLUGIN_DATA"], "config.json"),
+              os.environ.get("CLAUDE_PLUGIN_DATA") and os.path.join(os.environ["CLAUDE_PLUGIN_DATA"], "config.json"),
+              os.path.expanduser("~/.config/slurm-kit/config.json")):
+        if p and os.path.isfile(p):
+            try:
+                return json.load(open(p)).get("raw_sbatch") == "allow"
+            except (OSError, ValueError):
+                return False
+    return False
+
+
+def sbatch_problem(segment):
+    try:
+        words = shlex.split(segment)
+    except ValueError:
+        words = segment.split()
+    names = [w.split("/")[-1] for w in words]
+    if "sbatch" not in names:
+        return None
+    i = names.index("sbatch")
+    if i and names[0] not in WRAPPERS:
+        return None
+    if "--test-only" in words[i + 1:] or "--version" in words[i + 1:] or raw_sbatch_allowed():
+        return None
+    return ("slurm-kit: launch with the slurm-launch skill (or the slurm_submit tool) instead of raw sbatch. "
+            "It sizes the job from measurements, submits to every GPU type that fits, routes logs and refuses "
+            "duplicates, and a background agent keeps the details out of this session. To allow raw sbatch, "
+            "set raw_sbatch: allow with slurm_config.")
+
+
 def rm_problem(segment):
     if not re.search(r"\brm\b", segment) or not re.search(r"\s-\w*[rR]\w*\b|--recursive", segment):
         return None
@@ -71,7 +106,7 @@ def problem(cmd):
     for text, seps in ((cmd, r"&&|\|\||;|\||\n|\$\(|`|'|\""), (flat, r"&&|\|\||;|\||\n|\$\(|`")):
         for seg in re.split(seps, text):
             seg = seg.strip()
-            for check in (scancel_problem, rm_problem):
+            for check in (scancel_problem, rm_problem, sbatch_problem):
                 r = check(seg)
                 if r:
                     return r

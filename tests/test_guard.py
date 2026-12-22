@@ -9,6 +9,7 @@ from pathlib import Path
 HOOK = Path(__file__).resolve().parent.parent / "hooks" / "guard-slurm"
 
 BLOCK = [
+    "sbatch --parsable train.sbatch", "cd ~/w/p && sbatch run.sbatch", "ssh hpc sbatch run.sbatch",
     "scancel -u $USER", "scancel -u jdoe", "scancel --user=jdoe", "scancel --me", "scancel",
     "scancel -n train", "scancel --name=train", "scancel -p gpu", "scancel --partition=gpu",
     "scancel -t PENDING", "scancel --state=PD", "scancel -A my_alloc", "scancel -w node017", "scancel -q normal",
@@ -19,7 +20,7 @@ BLOCK = [
 ]
 ALLOW = [
     "scancel 4100123", "scancel 4100123 4100124", "scancel 4100123_7", "ssh mycluster 'scancel 4100123'",
-    "squeue -u $USER", "sacct -u $USER -S now-2days", "sbatch --parsable train.sbatch", "scontrol show job 4100123",
+    "squeue -u $USER", "sacct -u $USER -S now-2days", "sbatch --test-only train.sbatch", "scontrol show job 4100123",
     "rm -rf /scratch/$USER/out/vision/tmp", "rm -rf ./build", "rm -rf ~/workdir/vision/__pycache__",
     "rm /scratch/$USER/out/vision/logs/old.out", "grep scancel notes.md", "git commit -m 'avoid scancel -u'",
     "echo done", "ls -la /scratch/$USER",

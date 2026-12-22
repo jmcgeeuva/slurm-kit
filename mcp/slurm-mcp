@@ -329,10 +329,12 @@ AGENT_MODELS = ("haiku", "sonnet", "opus", "inherit")  # model for the plugin's 
 
 def t_config(args, cfg):
     keys = ("host", "account", "out_root", "workdir", "gpu_scout", "env_setup", "envs", "scout_min_pending", "gpu_mem",
-            "launch_partitions", "gpu_idle_hours", "launcher_model", "triage_model")
+            "launch_partitions", "gpu_idle_hours", "launcher_model", "triage_model", "raw_sbatch")
     changes = {k: v for k, v in args.items() if k in keys and v not in (None, "")}
     if changes.get("gpu_scout") not in (None, "off", "on", "auto"):
         raise ClusterError("gpu_scout must be off, on or auto")
+    if changes.get("raw_sbatch") not in (None, "redirect", "allow"):
+        raise ClusterError("raw_sbatch must be redirect or allow")
     for k in ("launcher_model", "triage_model"):
         if changes.get(k) not in (None,) + AGENT_MODELS:
             raise ClusterError(f"{k} must be one of: {', '.join(AGENT_MODELS)}")
@@ -2048,6 +2050,7 @@ TOOLS = {
                                      "slurm-launcher agent (default haiku); inherit = same as the main session"},
                      triage_model={"type": "string", "enum": list(AGENT_MODELS), "description": "model for the "
                                    "slurm-triage agent (default haiku)"},
+                     raw_sbatch={"type": "string", "enum": ["redirect", "allow"], "description": "redirect (default): the safety hook sends raw sbatch in the shell to slurm-launch; allow: let it through"},
                      gpu_idle_hours={"type": "number", "description": "your site's limit for idle GPU jobs, if any "
                                      "(e.g. 3); slurm_doctor shows the time left"},
                      launch_partitions={"type": "array", "items": {"type": "string"},
