@@ -47,21 +47,26 @@ Developing on a cluster means a lot of small chores between real work: checking 
 
 ## Results
 
-An A/B test on a university Slurm cluster. The task was a 12-task GPU evaluation sweep, launched once by Claude Code without slurm-kit and once with it. Both sessions got the same prompt and the same facts, including where past runs were recorded. Every task completed in both.
+An A/B test on a university Slurm cluster. The task was a 12-task GPU evaluation sweep, launched by Claude Code without slurm-kit, then with two versions of it. Every session got the same prompt and the same facts, including where past runs were recorded.
 
-| Same 12-task sweep | Without slurm-kit | With slurm-kit |
-|---|---|---|
-| Request per task | 4 CPUs, 48G | 2 CPUs, 23G |
-| Memory efficiency (median per task) | 27% | **44%** |
-| Memory requested (GB-hours) | 187 | **90** (−52%) |
-| CPU efficiency (median per task) | 26% | **51%** |
-| Core-hours requested | 15.6 | **7.8** (−50%) |
-| Median task runtime | 14.0 min | 14.1 min |
-| Service units billed | 814 | 755 (−7%) |
+| Same 12-task sweep | Without slurm-kit | slurm-kit 0.9 | slurm-kit 0.10 |
+|---|---|---|---|
+| Request per task | 4 CPUs, 48G | 2 CPUs, 23G | 1 CPU; 12G or 23G by task |
+| Memory efficiency (median per task) | 27% | 44% | **70%** |
+| Memory requested (GB-hours) | 187 | 90 | **101**¹ (−46%) |
+| CPU efficiency (median per task) | 26% | 51% | **92%** |
+| Core-hours requested | 15.6 | 7.8 | **4.3** (−72%) |
+| Median task runtime | 14.0 min | 14.1 min | 15.3 min |
+| Tasks completed | 12/12 | 12/12 | 12/12¹ |
+| Service units billed | 814 | 755 | 831² |
 
-slurm-kit sized each task from the cluster's accounting of past runs of this exact submission (same script, arguments and environment variables). It added a margin to the measured peaks, so the requests held: the largest peaks were 18G of RAM and 40G of GPU memory. The same work freed half its memory and CPU requests for other jobs, without running slower. The saving in service units is small because GPU time dominates the bill.
+slurm-kit sizes each task from the cluster's accounting of past runs of this exact submission (same script, arguments and environment variables). Version 0.10 added per-task sizing, one CPU for single-threaded code, and a smaller margin for jobs measured many times with stable peaks.
 
-One sweep, one run per arm, so treat it as an example, not a benchmark. The [method and raw numbers](docs/RESULTS.md) are in the docs.
+¹ In the 0.10 run, 2 of the 12 tasks failed after 36 seconds. Their node ran out of memory while the tasks were using 2–4G of their 23G. When they were relaunched, they peaked at 18G and completed. The 101 GB-hours include that relaunch. A launcher error requested 64G for it instead of the planned 33G (since fixed), and that run alone was 43 GB-hours. slurm-kit 0.12 now recognizes this failure, raises those tasks' memory and relaunches them once on its own.
+
+² GPU time dominates the bill. The relaunch ran on A100s, which bill about 3× an A6000. The ten first-try tasks cost 463 SU.
+
+Three runs of one sweep: treat it as an example, not a benchmark. The [method and raw numbers](docs/RESULTS.md) are in the docs.
 
 ## What's inside
 
