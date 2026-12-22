@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.13.1] - 2026-12-22
+### Fixed
+- `slurm_plan` leaves out GPU types where this job failed within 2 minutes and never completed. That is usually an environment that doesn't support the GPU. A real sweep lost 6 of 12 tasks on B200 nodes.
+- An established job (5 or more completed runs) stays on GPU types it has completed on, unless the environment probe says a new type works or `allow_new_gpus: true` is passed. Runs whose accounting names no GPU type take it from a single-type partition.
+- Memory floors from node out-of-memory failures were lost whenever the last log searched had no match (`grep` exited 1).
+- `slurm_doctor` reads CUDA "named symbol not found" as an environment that doesn't support the GPU.
+- `slurm-launch`: the main session passes the launcher's result on and never resizes, cancels or resubmits its jobs. Concerns go back to the launcher.
+- Batch-script comments naming a memory size that failed apply only when nothing is measured.
+
 ## [0.13.0] - 2026-12-22
 ### Added
 - `slurm-creator` skill: writes a ready-to-submit batch script for any request (training, evaluation, benchmarks, sweeps as job arrays, preprocessing), with every resource line from `slurm_plan` and a sizing comment saying where each number came from. Asks once for the Slurm account when none is configured, offering the ones the cluster lists, and saves it. Tested on 3 cases against no skill: 22/22 checks passed with the skill and 11/22 without.

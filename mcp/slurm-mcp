@@ -26,7 +26,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "0.13.0"
+VERSION = "0.13.1"
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 HIGH, LOW = 0, 500000
 JOBID = re.compile(r"^\d+(?:_\d+)?$")
@@ -1357,6 +1357,21 @@ def measured_need(jobs, name, ids, headroom):
     return need
 
 
+def gpu_types_failed(jobs, name, part_types=None):
+    """GPU types where runs of this job failed within 2 minutes and none ever completed: usually an environment that
+    doesn't support that GPU (no kernel image, 'named symbol not found'). Also returns the types it completed on.
+    A run whose accounting names no GPU type takes it from its partition when that partition has only one type."""
+    def gt(j):
+        if j.get("gtype"):
+            return j["gtype"].lower()
+        ts = sorted((part_types or {}).get(j.get("partition") or "", ()))
+        return ts[0].lower() if len(ts) == 1 else None
+    runs = [(gt(j), j) for j in jobs.values() if j.get("gpus") and (not name or j.get("name") == name)]
+    done = {t for t, j in runs if t and j["state"] in ("COMPLETED", "TIMEOUT")}
+    fail = {t for t, j in runs if t and j["state"] == "FAILED" and (j.get("elapsed") or 0) < 120}
+    return fail - done, done
+
+
 def alloc_fail_floors(jobs, cfg):
     """Memory floors from runs that died early because the node ran out of memory while the job used far less than
     its request: {array task or None: GB}. The next request is 1.4× the one that failed."""
@@ -1371,7 +1386,7 @@ def alloc_fail_floors(jobs, cfg):
                 .replace("%x", j.get("name", "")).replace("%u", "$USER").replace("%%", "%"))
         cmds.append(f'echo ==F{k}; grep -m1 -iE "{ALLOC_FAIL}" "{path}" 2>/dev/null')
     try:
-        sec = sections(run("; ".join(cmds), cfg, timeout=60))
+        sec = sections(run("; ".join(cmds) + "; true", cfg, timeout=60))  # grep exits 1 when nothing matches
     except ClusterError:
         return {}
     floors = {}
@@ -1614,6 +1629,15 @@ def t_plan(args, cfg):
     budget = float(args["max_su_per_hour"]) if args.get("max_su_per_hour") not in (None, "") else None
     def_mem = lambda part: float(usable.get(part, {}).get("DefMemPerCPU", 0) or 0) / 1024 * (cpus or 1)
     matrix = load_matrix()
+    try:
+        part_types = cluster_gpu_types(cfg)
+    except ClusterError:
+        part_types = {}
+    fast_fail, done_types = gpu_types_failed(jobs, name, part_types)
+    # an established job (5+ completed runs) stays on GPU types it has completed on, unless the environment probe
+    # says a new type works or the caller allows new types: an untested GPU can fail at once (CUDA architecture)
+    n_done = sum(1 for j in jobs.values() if j.get("state") == "COMPLETED" and (not name or j.get("name") == name))
+    known_only = n_done >= 5 and len(done_types) > 0 and not args.get("allow_new_gpus")
     for nd in nodes:
         nd["gmem"] = nd.get("gmem") or node_gpu_mem(nd["type"], nd["feats"], nd["part"], cfg)
         w = billing_weights(usable.get(nd["part"], {}))
@@ -1636,6 +1660,11 @@ def t_plan(args, cfg):
             why.append("interactive/debug partition")
         if nd["type"] in matrix and not any(e.get("ok") for e in matrix[nd["type"]].get("envs", {}).values()):
             why.append("no working environment (slurm-gpu-envs)")
+        elif nd["type"].lower() in fast_fail:
+            why.append("this job failed within 2 min on it and never completed there (likely environment)")
+        elif known_only and nd["type"].lower() not in done_types and \
+                not (nd["type"] in matrix and any(e.get("ok") for e in matrix[nd["type"]].get("envs", {}).values())):
+            why.append("this job has never run on it (allow_new_gpus: true to try)")
         nd["why"] = why
         nd["now"] = live and not why and nd["state"] in ("idle", "mix", "mixed") and nd["free"] >= n and \
             (not cpus or nd["cpu_idle"] >= cpus) and (not mem or nd["mem_free"] >= mem)
@@ -2079,7 +2108,7 @@ REASONS = {
 ALLOC_FAIL = r"can't allocate memory|Cannot allocate memory|std::bad_alloc|MemoryError"
 LOG_ERRORS = [
     (r"CUDA out of memory|OutOfMemoryError", "GPU out of memory: smaller batch, gradient accumulation or a bigger GPU."),
-    (r"no kernel image is available|not compatible with the current PyTorch", "The environment's PyTorch doesn't support this GPU: run it in an environment built for this GPU (slurm-gpu-envs skill)."),
+    (r"no kernel image is available|not compatible with the current PyTorch|named symbol not found", "The environment's PyTorch doesn't support this GPU: run it in an environment built for this GPU (slurm-gpu-envs skill)."),
     (ALLOC_FAIL, "The node ran out of memory while the job used far less than it asked for (other jobs on the node, "
                  "or memory reserved but not used, e.g. by data-loader workers): relaunch with --mem × 1.4. slurm_plan "
                  "raises the request for this job from now on."),
@@ -2520,6 +2549,9 @@ TOOLS = {
                      days={"type": "integer", "default": 90}, gpus={"type": "integer"},
                      gpu_mem={"type": "number", "description": "GB needed per GPU"}, cpus_per_task={"type": "integer"},
                      mem={"type": "string"}, time={"type": "string"}, headroom={"type": "number", "default": 0.2},
+                     allow_new_gpus={"type": "boolean", "description": "for a job with past runs, also offer GPU types "
+                                     "it has never completed on (default: only types it has completed on, unless the "
+                                     "environment probe says a type works)"},
                      safe={"type": "boolean", "description": "safe mode: more memory, CPUs, GPU memory and time than "
                            "the measurements need, for a run that must not fail and can wait (default: config safe_mode)"},
                      script={"type": "string", "description": "for a scheduler start estimate; with script_args/export, "
