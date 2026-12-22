@@ -43,7 +43,25 @@ Developing on a cluster means a lot of small chores between real work: checking 
 - **It sizes jobs from what they used.** `--mem`, `--cpus-per-task` and `--time` from every past run (array tasks included), not from one email, and the GPU type and count from measured GPU memory and your own queue waits.
 - **You never pick a GPU.** "Launch the finetune run" sizes it from past runs (or a short smoke test on the cluster), finds every GPU type big enough, reads what is free right now, and submits to all of them at once so it starts wherever it can.
 - **It submits the code you pushed.** `git pull --ff-only` before `sbatch`, no duplicate jobs, safe retry when the controller is busy, resumable chains past the time limit.
-- **It can't wreck the queue.** It cancels by job id only, and a safety hook blocks `scancel -u $USER` and `rm -rf` of a scratch or home folder, whatever tool the agent uses (tested on 29 dangerous and 16 normal commands: `python3 tests/test_guard.py`).
+- **It can't wreck the queue.** It cancels by job id only, and a safety hook blocks `scancel -u $USER` and `rm -rf` of a scratch or home folder, whatever tool the agent uses (tested on 32 commands it must block and 16 it must allow: `python3 tests/test_guard.py`).
+
+## Results
+
+An A/B test on a university Slurm cluster. The task was a 12-task GPU evaluation sweep, launched once by Claude Code without slurm-kit and once with it. Both sessions got the same prompt and the same facts, including where past runs were recorded. Every task completed in both.
+
+| Same 12-task sweep | Without slurm-kit | With slurm-kit |
+|---|---|---|
+| Request per task | 4 CPUs, 48G | 2 CPUs, 23G |
+| Memory efficiency (median per task) | 27% | **44%** |
+| Memory requested (GB-hours) | 187 | **90** (−52%) |
+| CPU efficiency (median per task) | 26% | **51%** |
+| Core-hours requested | 15.6 | **7.8** (−50%) |
+| Median task runtime | 14.0 min | 14.1 min |
+| Service units billed | 814 | 755 (−7%) |
+
+slurm-kit sized each task from the cluster's accounting of past runs of this exact submission (same script, arguments and environment variables). It added a margin to the measured peaks, so the requests held: the largest peaks were 18G of RAM and 40G of GPU memory. The same work freed half its memory and CPU requests for other jobs, without running slower. The saving in service units is small because GPU time dominates the bill.
+
+One sweep, one run per arm, so treat it as an example, not a benchmark. The [method and raw numbers](docs/RESULTS.md) are in the docs.
 
 ## What's inside
 
