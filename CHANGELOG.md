@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.0] - 2026-12-22
+### Added
+- `slurm-creator` skill: writes a ready-to-submit batch script for any request (training, evaluation, benchmarks, sweeps as job arrays, preprocessing), with every resource line from `slurm_plan` and a sizing comment saying where each number came from. Asks once for the Slurm account when none is configured, offering the ones the cluster lists, and saves it. Tested on 3 cases against no skill: 22/22 checks passed with the skill and 11/22 without.
+- Safe mode: `slurm_plan safe: true`, or `safe_mode: true` in the config, for runs that must not fail and can wait. Memory is set to at least the measured peak × 1.5, CPUs × 1.5 (at least + 1), GPU memory + 15%, and time to twice the longest run. The launcher and `slurm-creator` use it when the user asks.
+- CPU-only planning: `slurm_plan gpus: 0` lists the partitions without GPUs that fit, leaving out multi-node, large-memory (unless needed) and ones that cost more than twice the cheapest per hour.
+- `slurm_check` lists the accounts you can charge.
+
 ## [0.12.0] - 2026-12-22
 ### Added
 - Node out-of-memory failures: a job that dies early with "Cannot allocate memory" while using far less than its request is diagnosed by `slurm_doctor` as the node running out (other jobs, or memory reserved by data-loader workers), not the request being too small. `slurm_plan` then raises that job's (or array task's) `--mem` to 1.4× the request that failed, and `slurm-watch` relaunches those tasks once (`relaunch_on_node_oom`, default true). Found on a real sweep: two tasks at 23G failed in 36 s on a packed node while using 2–4G.

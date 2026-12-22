@@ -26,7 +26,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "0.12.0"
+VERSION = "0.13.0"
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 HIGH, LOW = 0, 500000
 JOBID = re.compile(r"^\d+(?:_\d+)?$")
@@ -236,7 +236,7 @@ def demo(cmd):
     if "==GNODES" in cmd:
         return DEMO_PLAN
     if "sinfo --version" in cmd:
-        return "demo@login1 (demo cluster)\nslurm 25.05.6\n"
+        return "demo@login1 (demo cluster)\nslurm 25.05.6\n==ACCT\ndemo_lab\ndemo_class\n"
     if cmd.startswith("sinfo -a -h -o '%P|%G'"):
         return DEMO_GRES
     if cmd.startswith("sacct") and "Eligible" in cmd:
@@ -343,9 +343,9 @@ AGENT_MODELS = ("haiku", "sonnet", "opus", "inherit")  # model for the plugin's 
 def t_config(args, cfg):
     keys = ("host", "account", "out_root", "workdir", "gpu_scout", "env_setup", "envs", "scout_min_pending", "gpu_mem",
             "launch_partitions", "gpu_idle_hours", "launcher_model", "triage_model", "raw_sbatch",
-            "watch_auto_stop", "watch_recheck_minutes", "watch_max_pause_hours", "relaunch_on_node_oom")
+            "watch_auto_stop", "watch_recheck_minutes", "watch_max_pause_hours", "relaunch_on_node_oom", "safe_mode")
     changes = {k: v for k, v in args.items() if k in keys and v not in (None, "")}
-    for k in ("watch_auto_stop", "relaunch_on_node_oom"):
+    for k in ("watch_auto_stop", "relaunch_on_node_oom", "safe_mode"):
         if k in changes and not isinstance(changes[k], bool):
             changes[k] = str(changes[k]).lower() in ("true", "1", "yes", "on")
     if changes.get("gpu_scout") not in (None, "off", "on", "auto"):
@@ -365,10 +365,17 @@ def t_config(args, cfg):
 
 
 def t_check(args, cfg):
-    out = run('echo "$USER@$(hostname)"; sinfo --version 2>/dev/null || echo "sinfo not found"', cfg, timeout=30)
+    out = run('echo "$USER@$(hostname)"; sinfo --version 2>/dev/null || echo "sinfo not found"; echo ==ACCT; '
+              'sacctmgr -n -P show assoc user=$USER format=Account 2>/dev/null | sort -u', cfg, timeout=30)
     if "sinfo not found" in out:
         raise ClusterError(f"reached {out.splitlines()[0]}, but Slurm commands are not on PATH there")
-    return "Connected: " + out.strip()
+    head, _, acct = out.partition("==ACCT")
+    accts = [a.strip() for a in acct.split() if a.strip()]
+    res = "Connected: " + head.strip()
+    if accts:
+        res += "\nAccounts you can charge: " + ", ".join(accts)
+        res += f" (config account: {cfg['account']})" if cfg.get("account") else " (none set: save one with slurm_config account)"
+    return res
 
 
 def t_queue(args, cfg):
@@ -1099,6 +1106,75 @@ def gpus(spec, used=False):
     return out
 
 
+def cpu_plan(cpus, mem, tsec, cfg, args):
+    """Plan a CPU-only job: partitions you may use whose nodes have no GPUs, ranked by nodes that fit it now."""
+    sec = sections(run(PLAN_CMD, cfg, timeout=120))
+    usable = usable_partitions(sec)
+    parts = defaultdict(lambda: {"nodes": 0, "fit": 0, "gpu": 0, "cpu_max": 0, "mem_max": 0.0})
+    for line in sec["GNODES"]:
+        f = line.split("|")
+        if len(f) < 9 or f[1] not in usable:
+            continue
+        cs = (f[5].split("/") + ["0"] * 4)[:4]
+        mt, mf = int(f[6] or 0) / 1024, (int(f[6] or 0) - int(f[7] or 0)) / 1024
+        d = parts[f[1]]
+        d["nodes"] += 1
+        d["gpu"] += 1 if sum(gpus(f[2]).values()) else 0
+        d["cpu_max"], d["mem_max"] = max(d["cpu_max"], int(cs[3] or 0)), max(d["mem_max"], mt)
+        state = re.sub(r"[^a-z]", "", f[4].lower())
+        if state in ("idle", "mix", "mixed") and int(cs[1] or 0) >= (cpus or 1) and mf >= (mem or 0):
+            d["fit"] += 1
+    rows, ok = [], []
+    for name, d in parts.items():
+        p = usable[name]
+        why = ""
+        if d["gpu"]:
+            why = "GPU partition"
+        elif re.search(r"interactive|debug|dev", name, re.I):
+            why = "interactive/debug"
+        elif int(p.get("MinNodes", "0") or 0) > 1:
+            why = "multi-node only"
+        elif (cpus or 1) > d["cpu_max"] or (mem or 0) > d["mem_max"]:
+            why = "nodes too small"
+        else:
+            lim = p.get("MaxTime", "UNLIMITED")
+            if tsec and lim not in ("UNLIMITED", "INFINITE") and (to_sec(lim) or 0) < tsec:
+                why = f"time limit {lim}"
+        if why:
+            continue
+        su, _ = su_per_hour(billing_weights(p), cpus, mem, 0, "")
+        ok.append(name)
+        rows.append((name, d["nodes"], d["fit"], p.get("MaxTime", "-"), f"≈{su:.0f}"))
+    # large-memory partitions only when the request needs them; cost within 2x of the cheapest
+    normal = [r for r in rows if not re.search(r"largemem|bigmem|highmem", r[0], re.I)]
+    left = []
+    if normal:
+        left += [f"{r[0]} (large-memory, not needed)" for r in rows if r not in normal]
+        rows = normal
+    cheapest = min(float(r[4][1:]) for r in rows) if rows else 0
+    left += [f"{r[0]} (≈{float(r[4][1:]) / cheapest:.0f}× the SU/hour)" for r in rows if float(r[4][1:]) > 2 * cheapest]
+    rows = [r for r in rows if float(r[4][1:]) <= 2 * cheapest]
+    rows.sort(key=lambda r: (-r[2], float(r[4][1:])))
+    ok = [r[0] for r in rows]
+    out = ["", "## CPU partitions that fit (live, totals only)"]
+    if not rows:
+        return out + ["None of your partitions without GPUs fits this request: lower --cpus-per-task/--mem/--time, or "
+                      "check partition limits with slurm_check."]
+    out.append(table(["Partition", "Nodes", "Nodes that fit it now", "Time limit", "SU/hour"], rows))
+    if left:
+        out.append("Left out: " + "; ".join(left) + ".")
+    sub = {"partition": ",".join(ok)}
+    for k, v in (("cpus_per_task", cpus), ("mem", f"{-(-mem // 1):.0f}G" if mem else None),
+                 ("time", fmt_time(tsec) if tsec else None)):
+        if v:
+            sub[k] = v
+    if cfg.get("account"):
+        sub["account"] = cfg["account"]
+    out += ["", "## Request", "No --gres: CPU-only. Submit to every partition above at once; Slurm starts it wherever it "
+            "can run first.", "slurm_submit arguments: " + json.dumps(sub)]
+    return out
+
+
 def usable_partitions(s):
     """Partitions that are UP and allow one of your accounts and groups: {name: scontrol fields}."""
     groups = set(" ".join(s["GROUPS"]).split())
@@ -1365,9 +1441,16 @@ def array_spec(tasks):
     return ",".join(out)
 
 
+def safe_cpus(c):
+    return max(c + 1, -(-c * 3 // 2)) if c else c
+
+
 def t_plan(args, cfg):
     args = norm_args(args)
+    safe = args["safe"] if args.get("safe") is not None else bool(cfg.get("safe_mode", False))
     headroom = float(args.get("headroom", 0.2))
+    if safe:
+        headroom = max(headroom, 0.5)  # measured peak × 1.5 instead of × 1.1–1.2
     ids = [str(i) for i in args.get("job_ids", []) if JOBID.match(str(i))]
     name = args.get("name")
     need = {}
@@ -1385,30 +1468,55 @@ def t_plan(args, cfg):
                                   "less than requested; --mem is raised to 1.4× the request that failed")
     src = need.get("source", "no measured runs")
     given = {k: args[k] for k in ("gpus", "gpu_mem", "cpus_per_task", "mem", "time") if args.get(k) not in (None, "")}
-    n = int(given.get("gpus") or need.get("gpus") or 1)
+    n = int(given["gpus"]) if "gpus" in given else int(need.get("gpus") or 1)
     gmem = float(given["gpu_mem"]) if "gpu_mem" in given else need.get("gpu_mem")
     cpus = int(given.get("cpus_per_task") or need.get("cpus") or 0) or None
     mem = to_gb(str(given["mem"])) if "mem" in given else need.get("mem")
     tsec = to_sec(str(given["time"])) if "time" in given else need.get("time")
+    safe_note, cpus0 = None, cpus
+    if safe:
+        # safe mode: trade a longer wait for a run that won't fail for lack of resources
+        if mem:
+            mem = max(mem * (1.25 if "mem" in given else 1.0), mem + 4)
+        cpus = safe_cpus(cpus)
+        if gmem:
+            gmem *= 1.15
+        if tsec:
+            tsec *= 1.3 if "time" in given else 4 / 3  # measured: longest × 2 instead of × 1.5
+        safe_note = ("Safe mode: memory ≥ measured peak × 1.5 (estimates × 1.25, at least + 4G), CPUs × 1.5 (at least "
+                     "+ 1), GPU memory + 15%, time × 2 of the longest run (estimates × 1.3). The job may wait longer and "
+                     "uses more of your allocation, but is much less likely to run out of memory or time.")
     lines = ["## What the run needs",
              table(["", "Value", "From"], [
                  ("GPUs", n, "given" if "gpus" in given else src),
-                 ("GPU memory per GPU", f"≥ {gmem:.0f}G" if gmem else "unknown (any GPU)",
+                 ("GPU memory per GPU", f"≥ {gmem:.0f}G" if gmem else ("-" if n == 0 else "unknown (any GPU)"),
                   "given" if "gpu_mem" in given else (src + ", peak + 5% (at least + 2G)" if gmem else "-")),
                  ("--cpus-per-task", cpus or "script/default", "given" if "cpus_per_task" in given else
-                  (src + (", about one busy core (single-threaded)" if cpus == 1 else ", 90th pct busy cores × 1.5") if cpus else "-")),
+                  (src + (", about one busy core (single-threaded)" if cpus0 == 1 else ", 90th pct busy cores × 1.5") if cpus else "-")),
                  ("--mem", f"{mem:.0f}G" if mem else "script/default", "given" if "mem" in given else
                   (src + f", peak × {1 + need.get('margin', headroom):.1f}" if mem else "-")),
                  ("--time", fmt_time(tsec) if tsec else "script/default", "given" if "time" in given else
                   (src + ", longest × 1.5" if tsec else "-"))])]
+    if safe:
+        lines[1] = (lines[1].replace("longest × 1.5", "longest × 2")
+                    .replace(", about one busy core (single-threaded)", ", 1 busy core + 1 (safe mode)")
+                    .replace(", 90th pct busy cores × 1.5", ", 90th pct busy cores × 1.5, then × 1.5 (safe mode)")
+                    .replace("peak + 5% (at least + 2G)", "peak + 5% (at least + 2G), + 15% (safe mode)"))
     for k in ("time_note", "util_note", "alloc_note"):
         if need.get(k):
             lines.append(f"Note: {need[k]}.")
+    if safe_note:
+        lines.append(safe_note)
     if variant and not need:
         lines.append("No past runs with this script, these arguments and these environment variables.")
     task_plan = None
     if args.get("by_task"):
         tg = task_plan = task_groups(jobs, headroom, floors=floors) if jobs else None
+        if tg and safe:
+            for g in tg["groups"]:
+                g["cpus"] = safe_cpus(g["cpus"])
+                g["gpu_mem"] = g["gpu_mem"] * 1.15 if g["gpu_mem"] else g["gpu_mem"]
+                g["time"] = g["time"] * 4 / 3 if g["time"] else g["time"]
         if not tg:
             lines.append("Per-task sizing: needs past runs of at least two array tasks of this same script, arguments "
                          "and environment variables; sizing the whole array as one.")
@@ -1425,6 +1533,8 @@ def t_plan(args, cfg):
         lines.append("No measurements: run a smoke test first (slurm-launch skill) or pass gpu_mem/mem/cpus_per_task "
                      "estimated from the code.")
 
+    if n == 0:
+        return "\n".join(lines + cpu_plan(cpus, mem, tsec, cfg, args))
     live = cfg.get("gpu_scout", "on") != "off"
     if not live:
         types = cluster_gpu_types(cfg)
@@ -2327,6 +2437,8 @@ TOOLS = {
                      watch_auto_stop={"type": "boolean", "description": "repeated progress updates stop when all "
                                       "jobs have finished and pause while only pending jobs are left (default true); "
                                       "false keeps them running until you stop them"},
+                     safe_mode={"type": "boolean", "description": "size every launch in safe mode (more memory, CPUs, "
+                                "GPU memory and time; longer waits, fewer failures). Default false"},
                      relaunch_on_node_oom={"type": "boolean", "description": "relaunch tasks once, with 1.4× the "
                                            "memory, when they die because the node ran out of memory (default true)"},
                      watch_recheck_minutes={"type": "number", "description": "while only pending jobs are left and Slurm "
@@ -2408,6 +2520,8 @@ TOOLS = {
                      days={"type": "integer", "default": 90}, gpus={"type": "integer"},
                      gpu_mem={"type": "number", "description": "GB needed per GPU"}, cpus_per_task={"type": "integer"},
                      mem={"type": "string"}, time={"type": "string"}, headroom={"type": "number", "default": 0.2},
+                     safe={"type": "boolean", "description": "safe mode: more memory, CPUs, GPU memory and time than "
+                           "the measurements need, for a run that must not fail and can wait (default: config safe_mode)"},
                      script={"type": "string", "description": "for a scheduler start estimate; with script_args/export, "
                              "only past runs of this script with these arguments and variables are measured"},
                      script_args={"type": "array", "items": {"type": "string"}},

@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: cpu-tokenize-job
+expected_outcome: |
+  A CPU-only script (no GPU) on a CPU partition, with cpus matched to the 16 workers, memory sized from the code, about 4 hours, output on scratch, and the configured account.
+context:
+  scaffold_script: place-files.sh

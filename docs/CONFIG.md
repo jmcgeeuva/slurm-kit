@@ -28,6 +28,7 @@ With no file at all, the server runs the built-in **demo cluster**. Files the to
 | `watch_recheck_minutes` | `60` | While only queued jobs remain and Slurm has no start prediction, check again after this many minutes. | `30` |
 | `watch_max_pause_hours` | `6` | Longest pause between checks while jobs are queued, even when the predicted start is later (jobs often start earlier). | `3` |
 | `relaunch_on_node_oom` | `true` | When tasks die early because the node ran out of memory while they used far less than they asked for, relaunch them once with 1.4× the memory (`slurm-watch`). `false` only reports it. | `false` |
+| `safe_mode` | `false` | Size every launch in safe mode: memory ≥ measured peak × 1.5, CPUs × 1.5 (at least + 1), GPU memory + 15%, time × 2 of the longest run. Jobs wait longer and use more allocation but rarely fail for lack of resources. Per launch: `slurm_plan safe: true`, or ask for "safe mode". | `true` |
 | `gpu_idle_hours` | none | Your site's limit for GPU jobs that leave their GPU idle, if it has one. `slurm_doctor` then shows the time left before a job would hit it. | `3` |
 | `launch_partitions` | `[]` | Partitions `slurm_plan` may use besides the ones you used in the last 30 days. Open partitions you have never used are left out on purpose, because some are reserved by policy rather than by Slurm settings. | `["gpu-h100"]` |
 | `scout_min_pending` | `2` | With `gpu_scout: "auto"`, how many of your jobs must be waiting before the scout is suggested. | `3` |
