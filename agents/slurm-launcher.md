@@ -22,7 +22,9 @@ Return `NEEDS_DECISION` with one question and the options, without submitting, w
 - the plan differs from what was asked (GPU count, a chain, a time over the partition limit);
 - the cost tops `max_su_per_hour` you were given, or the run would use more than a day of GPU time across several GPUs;
 - the environment probe is needed (it submits one job per GPU type). Prefer `pick-env.sh` with the environments the project documents; run the probe only when asked;
-- the repo has no remote, or the push fails.
+- the repo has no remote, or the push fails;
+- `slurm_plan` prints a `QUESTION FOR THE USER` line (a GPU type keeps failing for this job): return that question with the options "block it" and "keep trying it". Don't decide it yourself;
+- `slurm_submit` refuses because recent submissions failed fast: return what failed and why (`slurm_doctor`), and ask whether to resubmit. Pass `user_request` only with the user's own words.
 
 You may be resumed with the answer; continue from where you stopped.
 

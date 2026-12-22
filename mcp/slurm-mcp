@@ -26,7 +26,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "0.13.2"
+VERSION = "0.14.0"
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 HIGH, LOW = 0, 500000
 JOBID = re.compile(r"^\d+(?:_\d+)?$")
@@ -342,7 +342,7 @@ AGENT_MODELS = ("haiku", "sonnet", "opus", "inherit")  # model for the plugin's 
 
 def t_config(args, cfg):
     keys = ("host", "account", "out_root", "workdir", "gpu_scout", "env_setup", "envs", "scout_min_pending", "gpu_mem",
-            "launch_partitions", "gpu_idle_hours", "launcher_model", "triage_model", "raw_sbatch", "raw_scancel",
+            "launch_partitions", "gpu_idle_hours", "launcher_model", "triage_model", "raw_sbatch", "raw_scancel", "max_fast_failures", "gpu_choices",
             "watch_auto_stop", "watch_recheck_minutes", "watch_max_pause_hours", "relaunch_on_node_oom", "safe_mode")
     changes = {k: v for k, v in args.items() if k in keys and v not in (None, "")}
     for k in ("watch_auto_stop", "relaunch_on_node_oom", "safe_mode"):
@@ -357,6 +357,19 @@ def t_config(args, cfg):
         if changes.get(k) not in (None,) + AGENT_MODELS:
             raise ClusterError(f"{k} must be one of: {', '.join(AGENT_MODELS)}")
     p = config_path()
+    if "gpu_choices" in changes:  # merge per job and type, so one answer doesn't erase earlier ones
+        gc = changes["gpu_choices"]
+        if isinstance(gc, str):
+            gc = json.loads(gc)
+        merged = {k: dict(v) for k, v in (cfg.get("gpu_choices") or {}).items()}
+        for job, types in gc.items():
+            for t, v in (types or {}).items():
+                if v not in ("block", "allow"):
+                    raise ClusterError("gpu_choices values must be block or allow")
+                merged.setdefault(job, {})[t.lower()] = v
+        changes["gpu_choices"] = merged
+    if "max_fast_failures" in changes:
+        changes["max_fast_failures"] = max(0, int(changes["max_fast_failures"]))
     if changes:
         cfg.update(changes)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -486,6 +499,16 @@ def t_submit(args, cfg):
     script = args["script"]
     rdir = args.get("remote_dir") or "."
     name = script_job_name(args, cfg, rdir)
+    limit = int(cfg.get("max_fast_failures", 2) or 0)
+    if limit > 0 and len(str(args.get("user_request") or "").strip()) < 8:
+        streak = fast_failure_streak(name, cfg)
+        if len(streak) >= limit:
+            raise ClusterError(
+                f"Refused: the last {len(streak)} submissions of {name} ({', '.join(streak)}) all failed within "
+                f"{FAST_FAIL_MIN} minutes without a task completing. Resubmitting the same thing again is likely to fail "
+                "again. Find the cause first (slurm_doctor, slurm_tail), then ask the user. To submit anyway, pass "
+                "user_request with the user's own words asking for it. (Limit: max_fast_failures = "
+                f"{limit}; 0 turns it off.)")
     if not args.get("allow_duplicate"):
         dup = run(f"squeue -u $USER -h -t PD,R,CF -n {shlex.quote(name)} -o %i", cfg).split()
         if dup:
@@ -1636,10 +1659,10 @@ def t_plan(args, cfg):
     except ClusterError:
         part_types = {}
     fast_fail, done_types = gpu_types_failed(jobs, name, part_types)
-    # an established job (5+ completed runs) stays on GPU types it has completed on, unless the environment probe
-    # says a new type works or the caller allows new types: an untested GPU can fail at once (CUDA architecture)
-    n_done = sum(1 for j in jobs.values() if j.get("state") == "COMPLETED" and (not name or j.get("name") == name))
-    known_only = n_done >= 5 and len(done_types) > 0 and not args.get("allow_new_gpus")
+    # the user decides which GPU types a job avoids: blocked ones are left out; a type that keeps failing fast is
+    # only flagged, with a question for the user (never left out on our own)
+    choices = {k.lower(): v for k, v in ((cfg.get("gpu_choices") or {}).get(name or "", {}) or {}).items()}
+    ask_types = sorted(t for t in fast_fail if t not in choices)
     for nd in nodes:
         nd["gmem"] = nd.get("gmem") or node_gpu_mem(nd["type"], nd["feats"], nd["part"], cfg)
         w = billing_weights(usable.get(nd["part"], {}))
@@ -1662,11 +1685,8 @@ def t_plan(args, cfg):
             why.append("interactive/debug partition")
         if nd["type"] in matrix and not any(e.get("ok") for e in matrix[nd["type"]].get("envs", {}).values()):
             why.append("no working environment (slurm-gpu-envs)")
-        elif nd["type"].lower() in fast_fail:
-            why.append("this job failed within 2 min on it and never completed there (likely environment)")
-        elif known_only and nd["type"].lower() not in done_types and \
-                not (nd["type"] in matrix and any(e.get("ok") for e in matrix[nd["type"]].get("envs", {}).values())):
-            why.append("this job has never run on it (allow_new_gpus: true to try)")
+        elif choices.get(nd["type"].lower()) == "block":
+            why.append(f"you blocked it for {name}")
         nd["why"] = why
         nd["now"] = live and not why and nd["state"] in ("idle", "mix", "mixed") and nd["free"] >= n and \
             (not cpus or nd["cpu_idle"] >= cpus) and (not mem or nd["mem_free"] >= mem)
@@ -1727,6 +1747,12 @@ def t_plan(args, cfg):
     skipped = sorted({f"{nd['type']} ({', '.join(nd['why'])})" for nd in bad})
     if skipped:
         lines.append("Left out: " + "; ".join(skipped) + ".")
+    if ask_types and name:
+        lines += ["", "QUESTION FOR THE USER (ask before submitting): " + "; ".join(
+            f"GPU type {t} keeps failing for {name}: its runs there failed within 2 minutes and none completed "
+            "(often an environment that doesn't support that GPU). Do you want to block it?" for t in ask_types),
+            "Save the answer with slurm_config gpu_choices: {\"" + name + "\": {\"<type>\": \"block\"}} (or \"allow\" "
+            "to stop asking), then plan again. Until then the type stays in the plan."]
     if unused:
         lines.append("Not considered (you haven't used them in 30 days; add any you may use to launch_partitions with "
                      "slurm_config): " + ", ".join(unused) + ".")
@@ -2265,6 +2291,40 @@ def base_id(jid):
 
 
 KIT_TAG = "slurm-kit"
+FAST_FAIL_MIN = 10
+
+
+def fast_failure_streak(name, cfg, days=2):
+    """Most recent submissions of this job name that failed fast, newest first, stopping at the first that didn't.
+    A submission failed fast if no task completed and at least one failed within FAST_FAIL_MIN minutes. Submissions
+    that were only cancelled don't count either way."""
+    try:
+        out = run(f"sacct -u $USER -X -n -P -S now-{days}days --name={shlex.quote(name)} -o JobID,State,ElapsedRaw", cfg)
+    except ClusterError:
+        return []
+    subs = {}
+    for line in out.splitlines():
+        f = line.split("|")
+        if len(f) < 3 or not re.match(r"^\d", f[0]):
+            continue
+        base = re.match(r"^(\d+)", f[0]).group(1)
+        d = subs.setdefault(base, {"done": False, "fast": False, "other": False})
+        st = f[1].split()[0]
+        sec = int(f[2]) if f[2].isdigit() else 10 ** 9
+        if st in ("COMPLETED", "TIMEOUT", "RUNNING", "PENDING"):
+            d["done"] = True
+        elif st in ("FAILED", "OUT_OF_MEMORY", "NODE_FAIL", "BOOT_FAIL") and sec < FAST_FAIL_MIN * 60:
+            d["fast"] = True
+        elif not st.startswith("CANCELLED"):
+            d["other"] = True
+    streak = []
+    for base in sorted(subs, key=int, reverse=True):
+        d = subs[base]
+        if d["fast"] and not d["done"]:
+            streak.append(base)
+        elif d["done"] or d["other"]:
+            break
+    return streak
 
 
 def t_cancel(args, cfg):
@@ -2482,6 +2542,11 @@ TOOLS = {
                                      "slurm-launcher agent (default haiku); inherit = same as the main session"},
                      triage_model={"type": "string", "enum": list(AGENT_MODELS), "description": "model for the "
                                    "slurm-triage agent (default haiku)"},
+                     max_fast_failures={"type": "integer", "description": "slurm_submit refuses a job after this many "
+                                        "submissions in a row failed within 10 minutes, until the user asks for it "
+                                        "(default 2; 0 turns the limit off)"},
+                     gpu_choices={"type": "object", "description": "per job name, GPU types the user chose to block "
+                                  "or allow, e.g. {\"train\": {\"b200\": \"block\"}}; merged into the saved choices"},
                      raw_scancel={"type": "string", "enum": ["redirect", "allow"], "description": "redirect (default): "
                                   "the safety hook sends raw scancel to slurm_cancel, which guards jobs slurm-kit launched; allow: let it through"},
                      raw_sbatch={"type": "string", "enum": ["redirect", "allow"], "description": "redirect (default): the safety hook sends raw sbatch in the shell to slurm-launch; allow: let it through"},
@@ -2523,7 +2588,9 @@ TOOLS = {
                      "name already queued unless allow_duplicate, retries safely when Slurm is busy, and with chain: N "
                      "submits N links joined by afterany for runs longer than the time limit. Takes array and export (env vars) for job arrays and sweeps. Warns (never excludes nodes) "
                      "when the job could land on a GPU type with no working environment.",
-                     {**S(script={"type": "string"}, remote_dir={"type": "string"},
+                     {**S(user_request={"type": "string", "description": "the user's own words asking to submit "
+                                         "even though recent submissions of this job failed fast"},
+                          script={"type": "string"}, remote_dir={"type": "string"},
                           script_args={"type": "array", "items": {"type": "string"}},
                           partition={"type": "string"}, gres={"type": "string", "description": "e.g. gpu:a100:1"},
                           time={"type": "string"}, constraint={"type": "string"}, job_name={"type": "string"},
@@ -2571,9 +2638,6 @@ TOOLS = {
                      days={"type": "integer", "default": 90}, gpus={"type": "integer"},
                      gpu_mem={"type": "number", "description": "GB needed per GPU"}, cpus_per_task={"type": "integer"},
                      mem={"type": "string"}, time={"type": "string"}, headroom={"type": "number", "default": 0.2},
-                     allow_new_gpus={"type": "boolean", "description": "for a job with past runs, also offer GPU types "
-                                     "it has never completed on (default: only types it has completed on, unless the "
-                                     "environment probe says a type works)"},
                      safe={"type": "boolean", "description": "safe mode: more memory, CPUs, GPU memory and time than "
                            "the measurements need, for a run that must not fail and can wait (default: config safe_mode)"},
                      script={"type": "string", "description": "for a scheduler start estimate; with script_args/export, "

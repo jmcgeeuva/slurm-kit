@@ -25,6 +25,8 @@ With no file at all, the server runs the built-in **demo cluster**. Files the to
 | `triage_model` | `"haiku"` | Model for the background `slurm-triage` agent behind `slurm-doctor`. | `"sonnet"` |
 | `raw_sbatch` | `"redirect"` | The safety hook turns away `sbatch` typed in the shell (except `--test-only`) and points the agent to `slurm-launch` / `slurm_submit`, so launches go through sizing, logs and duplicate checks. Set `"allow"` to let raw `sbatch` through. | `"allow"` |
 | `raw_scancel` | `redirect` | `redirect`: the safety hook sends raw `scancel` to `slurm_cancel`, which refuses jobs slurm-kit launched unless the user asked for the cancel. `allow`: let raw `scancel <id>` through (mass cancels stay blocked). | `allow` |
+| `max_fast_failures` | `2` | `slurm_submit` refuses a job after this many submissions in a row failed within 10 minutes without a task completing, until the user asks for it in their own words. `0` turns the limit off. | `3` |
+| `gpu_choices` | `{}` | Per job name, GPU types you chose to `block` or `allow`. When a GPU type keeps failing for a job, `slurm_plan` asks you whether to block it and never leaves it out by itself. | `{"train": {"b200": "block"}}` |
 | `watch_auto_stop` | `true` | Repeated progress updates stop when every job has finished, and pause while only queued jobs remain, checking again around Slurm's predicted start. Set `false` to keep them running until you stop them. | `false` |
 | `watch_recheck_minutes` | `60` | While only queued jobs remain and Slurm has no start prediction, check again after this many minutes. | `30` |
 | `watch_max_pause_hours` | `6` | Longest pause between checks while jobs are queued, even when the predicted start is later (jobs often start earlier). | `3` |

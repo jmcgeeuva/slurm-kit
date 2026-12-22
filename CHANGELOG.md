@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.0] - 2026-12-22
+### Added
+- Fast-failure limit. `slurm_submit` refuses a job after `max_fast_failures` submissions in a row (default 2; `0` turns it off) failed within 10 minutes without a task completing. It refuses until the user asks for it in their own words (`user_request`). Submissions that were only cancelled don't count. This stops a session from resubmitting the same failing job over and over.
+- `gpu_choices` config: GPU types the user chose to block or allow, per job name.
+### Changed
+- GPU types are no longer left out automatically. When a GPU type keeps failing for a job, `slurm_plan` asks the user "GPU type X keeps failing for <job>. Do you want to block it?", and the launcher stops and passes the question on. The 0.13.1 rule that kept established jobs on GPU types they had completed on is removed, along with its `allow_new_gpus` option.
+
 ## [0.13.2] - 2026-12-22
 ### Added
 - Cancel guard. `slurm_submit` tags every job it submits (`--comment=slurm-kit`). `slurm_cancel` refuses a tagged job unless `user_request` carries the user's own words asking for the cancel. Jobs pending with `DependencyNeverSatisfied` are exempt, since they can never start. The safety hook sends raw `scancel <id>` to `slurm_cancel`; `raw_scancel: allow` turns that off. This happened in a real launch: the main session cancelled the launcher's correctly sized jobs and resubmitted them oversized.
