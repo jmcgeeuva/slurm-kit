@@ -52,7 +52,7 @@ Always go through `slurm_plan`: it reads the cluster's partitions, limits, billi
 - Add `light: true` for evaluation/inference and `max_su_per_hour` if the user mentioned a budget.
 - Add `safe: true` when the user says the run must not fail and they can wait (a deadline run, an expensive one-shot, "safe mode"): it requests more memory, CPUs, GPU memory and time than measured, trading a longer queue wait and more allocation for fewer failures. Say so in the sizing comment.
 
-Use the plan's numbers in the script. If you change one (a script comment names a size that failed: request 1.1 × that size; a benchmark pins one GPU type), write the reason in the sizing comment.
+Use the plan's numbers in the script. If you change one (a script comment names a size that failed and nothing is measured: request 1.1 × that size; a benchmark pins one GPU type), write the reason in the sizing comment.
 
 ## 4. Write the script
 
