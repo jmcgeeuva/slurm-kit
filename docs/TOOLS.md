@@ -29,7 +29,7 @@ The `slurm` MCP server (`mcp/slurm-mcp`) exposes these tools. You rarely call th
 
 | Tool | Arguments | What it does |
 |---|---|---|
-| `slurm_submit` | `script` (required), `remote_dir`, `script_args`, `partition`, `gres`, `time`, `constraint`, `job_name`, `mem`, `cpus_per_task`, `dependency`, `chain`, `allow_duplicate`, `git_pull` | `git pull --ff-only` in `remote_dir`, then `sbatch` with output under `out_root/<project>/logs`. Refuses a second job with the same name unless `allow_duplicate`. Retries safely when the controller is busy (checks the queue first). `chain: N` submits N links joined by `afterany`. |
+| `slurm_submit` | `script` (required), `remote_dir`, `script_args`, `partition`, `gres`, `time`, `constraint`, `job_name`, `mem`, `cpus_per_task`, `dependency`, `array`, `export`, `keep_script_output`, `chain`, `allow_duplicate`, `git_pull` | `git pull --ff-only` in `remote_dir`, then `sbatch` with output under `out_root/<project>/logs` (or the script's own paths with `keep_script_output`). `array` sets `--array` (e.g. `0-11`, `0-99%10`); `export` passes environment variables (`--export=ALL,KEY=value`). Refuses a second job with the same name unless `allow_duplicate`. Retries safely when the controller is busy (checks the queue first). `chain: N` submits N links joined by `afterany`. |
 | `slurm_cancel` | `job_ids` (required) | Cancels the listed job ids only. |
 | `slurm_priority` | `raise`, `lower`, `lower_rest`, `dry_run` | Sets nice 0 on pending jobs matching `raise` and 500000 on `lower`; no arguments shows current values. |
 

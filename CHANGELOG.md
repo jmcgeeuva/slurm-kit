@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.7.1] - 2026-12-22
+### Added
+- `slurm_submit` takes `array` (`--array`), `export` (environment variables) and `keep_script_output`. Found on a real launch: a job array that set its sweep through an environment variable could not be submitted through the tool.
+### Fixed
+- `slurm_availability` no longer shows "No reservations in the system" as a reservation row.
+
 ## [0.7.0] - 2026-12-21
 ### Added
 - Background agents: `slurm-launcher` runs a whole launch (script, smoke test, scaling check, plan, submit) and returns a summary of at most 12 lines plus a record in `.slurm-kit/launches.md`; `slurm-triage` reads doctor output and logs and returns findings. The main agent's context gets only the summaries. The launcher never edits training code: it returns `CODE_ERROR` for the main agent to fix, and `NEEDS_DECISION` for questions to the user.

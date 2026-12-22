@@ -25,7 +25,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 HIGH, LOW = 0, 500000
 JOBID = re.compile(r"^\d+(?:_\d+)?$")
@@ -464,11 +464,26 @@ def t_submit(args, cfg):
                       ("cpus_per_task", "--cpus-per-task")):
         if args.get(key):
             sb.append(f"{flag}={shlex.quote(str(args[key]))}")
+    array = str(args.get("array") or "").strip()
+    if array:
+        if not re.fullmatch(r"[\d,:%-]+", array):
+            raise ClusterError(f"array must look like 0-11, 1,3,5 or 0-99%10, not {array!r}")
+        sb.append(f"--array={array}")
+    exports = []
+    for k, v in (args.get("export") or {}).items():
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) or "," in str(v):
+            raise ClusterError(f"export {k}={v!r}: names must be shell variable names and values may not "
+                               "contain commas (sbatch --export splits on them)")
+        exports.append(f"{k}={shlex.quote(str(v))}")
     proj = rdir.rstrip("/").split("/")[-1] if rdir != "." else ""
-    if proj and cfg.get("out_root"):
+    if proj and cfg.get("out_root") and not args.get("keep_script_output"):
         out = f"{cfg['out_root'].rstrip('/')}/{proj}"
         pre.append(f'mkdir -p "{out}/logs"')
-        sb += [f'--output="{out}/logs/%x_%j.out"', f'--export=ALL,SLURM_KIT_OUT="{out}"']
+        pattern = "%x_%A_%a" if array else "%x_%j"
+        sb.append(f'--output="{out}/logs/{pattern}.out"')
+        exports.append(f'SLURM_KIT_OUT="{out}"')
+    if exports:
+        sb.append("--export=ALL," + ",".join(exports))
     tail = [shlex.quote(s) for s in [script] + list(args.get("script_args", []))]
     chain = max(1, min(int(args.get("chain", 1)), 20))
     ids, dep = [], args.get("dependency")
@@ -1021,6 +1036,8 @@ def t_availability(args, cfg):
             "Per-user limits (QOS|MaxTRESPU|MaxJobsPU|MaxWall): " + ("; ".join(limits) or "none found")]
     res = []
     for line in s["RES"]:
+        if "ReservationName=" not in line:  # e.g. "No reservations in the system"
+            continue
         r = kv(line)
         soon = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() + 2 * 86400))
         now = time.strftime("%Y-%m-%dT%H:%M:%S")
@@ -2001,7 +2018,7 @@ TOOLS = {
     "slurm_submit": (t_submit, "Submit a batch script. Runs `git pull --ff-only` in remote_dir first (so the cluster "
                      "runs the code you pushed), routes output to out_root/<project>/logs, refuses a second copy of a job "
                      "name already queued unless allow_duplicate, retries safely when Slurm is busy, and with chain: N "
-                     "submits N links joined by afterany for runs longer than the time limit. Warns (never excludes nodes) "
+                     "submits N links joined by afterany for runs longer than the time limit. Takes array and export (env vars) for job arrays and sweeps. Warns (never excludes nodes) "
                      "when the job could land on a GPU type with no working environment.",
                      {**S(script={"type": "string"}, remote_dir={"type": "string"},
                           script_args={"type": "array", "items": {"type": "string"}},
@@ -2010,6 +2027,11 @@ TOOLS = {
                           mem={"type": "string", "description": "e.g. 16G; overrides the script's #SBATCH --mem"},
                           cpus_per_task={"type": "integer"},
                           dependency={"type": "string", "description": "e.g. afterany:123"},
+                          array={"type": "string", "description": "sbatch --array, e.g. 0-11 or 0-99%10; overrides the script's own"},
+                          export={"type": "object", "additionalProperties": {"type": "string"},
+                                  "description": "environment variables for the job, e.g. {\"SEEDS\": \"1 2\"} (sbatch --export=ALL,...)"},
+                          keep_script_output={"type": "boolean", "description": "keep the script's own --output/--error "
+                                              "paths instead of routing logs to out_root/<project>/logs"},
                           chain={"type": "integer", "default": 1}, allow_duplicate={"type": "boolean"},
                           git_pull={"type": "boolean", "default": True}), "required": ["script"]}),
     "slurm_availability": (t_availability, "GPU scout (on by default; gpu_scout off disables it): cluster-wide GPU load as totals only "
