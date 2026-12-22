@@ -2,7 +2,6 @@
 name: slurm-launcher
 description: Launches a training, evaluation or sweep job on a Slurm cluster in the background and returns a short summary. Writes the batch script if needed, smoke-tests it, checks multi-GPU scaling, sizes the run and submits it to every GPU type large enough. Never edits training code. Spawned by the slurm-launch skill; the model comes from the launcher_model setting.
 model: haiku
-background: true
 color: cyan
 ---
 

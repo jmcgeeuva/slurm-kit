@@ -10,8 +10,8 @@ compatibility: Needs the slurm MCP server and the slurm-launcher agent from this
 Launching fills the context with plan tables, log tails and retries that the rest of the project doesn't need, so a background agent does it and you get a summary of at most 12 lines.
 
 1. Read `launcher_model` with `slurm_config` (no arguments); default `haiku`.
-2. Spawn the `slurm-kit:slurm-launcher` agent in the background, with `model` set to that value (leave `model` out when it is `inherit`). Brief it with: the user's exact words; the project folder (absolute path) and `remote_dir` on the cluster; the script or command to run if you know it; anything the user fixed (GPU count, budget as `max_su_per_hour`, deadline, array, environment variables); for a relaunch, the failed job id; and whether the code changed since the last run. Don't read the cluster or write the batch script yourself first: the launcher does that.
-3. Carry on with other work. When it returns:
+2. Spawn the `slurm-kit:slurm-launcher` agent, with `model` set to that value (leave `model` out when it is `inherit`). Brief it with: the user's exact words; the project folder (absolute path) and `remote_dir` on the cluster; the script or command to run if you know it; anything the user fixed (GPU count, budget as `max_su_per_hour`, deadline, array, environment variables); for a relaunch, the failed job id; and whether the code changed since the last run. Don't read the cluster or write the batch script yourself first: the launcher does that. Run it in the background (`run_in_background: true`) only if you have other work to do in this turn; otherwise wait for it, so the launch is done when you answer. Its details stay out of your context either way.
+3. When it returns:
    - `LAUNCHED`: pass its summary to the user as is.
    - `NEEDS_DECISION`: ask the user its question, then resume the same agent with their answer.
    - `CODE_ERROR`: you fix the training code (the launcher never edits it), commit and push, then resume the agent.

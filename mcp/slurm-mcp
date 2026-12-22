@@ -447,7 +447,18 @@ def scout_hint(cfg):
             "Call slurm_availability to look for a partition or GPU type that would start sooner.")
 
 
+def norm_args(args):
+    """Models sometimes pass script_args as one string and export as "K=V,K2=V2"; accept both."""
+    a = dict(args)
+    if isinstance(a.get("script_args"), str):
+        a["script_args"] = shlex.split(a["script_args"])
+    if isinstance(a.get("export"), str):
+        a["export"] = dict(kv.split("=", 1) for kv in re.split(r"[,\s]+", a["export"].strip()) if "=" in kv)
+    return a
+
+
 def t_submit(args, cfg):
+    args = norm_args(args)
     script = args["script"]
     rdir = args.get("remote_dir") or "."
     name = script_job_name(args, cfg, rdir)
@@ -1289,6 +1300,7 @@ def array_spec(tasks):
 
 
 def t_plan(args, cfg):
+    args = norm_args(args)
     headroom = float(args.get("headroom", 0.2))
     ids = [str(i) for i in args.get("job_ids", []) if JOBID.match(str(i))]
     name = args.get("name")
