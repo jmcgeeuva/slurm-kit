@@ -25,7 +25,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "0.7.1"
+VERSION = "0.8.0"
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 HIGH, LOW = 0, 500000
 JOBID = re.compile(r"^\d+(?:_\d+)?$")
@@ -515,6 +515,49 @@ def t_submit(args, cfg):
                 "(afterany), so the script must resume from its latest checkpoint and exit at once when "
                 "training is already done.")
     return msg + env_warning(args, cfg) + scout_hint(cfg)
+
+
+# ---------------------------------------------------------------- launch files to git
+
+LAUNCH_SUFFIXES = (".sbatch", ".slurm", ".sh")
+
+
+def t_git_push(args, cfg):
+    """Commit and push launch files only, so a background agent needs no Bash permission for git."""
+    repo = Path(os.path.expanduser(args["repo"])).resolve()
+    if not (repo / ".git").exists():
+        raise ClusterError(f"{repo} is not the top of a git repository")
+    paths = []
+    for p in args.get("paths") or []:
+        full = (repo / p).resolve()
+        if repo not in full.parents:
+            raise ClusterError(f"{p} is outside the repository")
+        if not (full.suffix in LAUNCH_SUFFIXES or full.name == ".gitignore"):
+            raise ClusterError(f"{p} is not a launch file (batch script, shell script or .gitignore). "
+                               "Training code, configs and data are changed by the main agent, not here.")
+        paths.append(str(full.relative_to(repo)))
+    if not paths:
+        raise ClusterError("give paths: the launch files to commit")
+
+    def git(*a):
+        r = subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, timeout=120)
+        if r.returncode:
+            raise ClusterError(f"git {a[0]}: {(r.stderr or r.stdout).strip()}")
+        return r.stdout.strip()
+    git("add", "--", *paths)
+    staged = git("diff", "--cached", "--name-only", "--", *paths)
+    if staged:
+        git("commit", "-m", args.get("message") or "Launch files", "--", *paths)
+    sha = git("rev-parse", "--short", "HEAD")
+    if not git("remote"):
+        return f"Commit {sha} ({'new' if staged else 'nothing new to commit'}). The repo has no remote, so the cluster copy won't update."
+    up = subprocess.run(["git", "-C", str(repo), "push"], capture_output=True, text=True, timeout=180)
+    if up.returncode:
+        up = subprocess.run(["git", "-C", str(repo), "push", "-u", "origin", git("branch", "--show-current")],
+                            capture_output=True, text=True, timeout=180)
+    if up.returncode:
+        raise ClusterError(f"commit {sha} made, push failed: {(up.stderr or up.stdout).strip()}")
+    return f"Commit {sha} ({'new: ' + ', '.join(staged.splitlines()) if staged else 'nothing new to commit'}), pushed."
 
 
 # ---------------------------------------------------------------- efficiency / right-sizing
@@ -2019,6 +2062,12 @@ TOOLS = {
                      lines={"type": "integer", "default": 40})),
     "slurm_progress": (t_progress, "One row per job: epoch/iteration, loss, status and latest validation, "
                        "parsed from each running job's log.", S(project={"type": "string"})),
+    "slurm_git_push": (t_git_push, "Commit and push launch files (batch scripts, shell scripts, .gitignore) in a local "
+                       "repository, so the cluster can pull them. Refuses any other file: training code, configs and data "
+                       "are not changed by launches.",
+                       {**S(repo={"type": "string", "description": "absolute path of the local repository"},
+                            paths={"type": "array", "items": {"type": "string"}, "description": "paths relative to repo"},
+                            message={"type": "string"}), "required": ["repo", "paths"]}),
     "slurm_submit": (t_submit, "Submit a batch script. Runs `git pull --ff-only` in remote_dir first (so the cluster "
                      "runs the code you pushed), routes output to out_root/<project>/logs, refuses a second copy of a job "
                      "name already queued unless allow_duplicate, retries safely when Slurm is busy, and with chain: N "

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0] - 2026-12-22
+### Changed
+- `slurm-launch` is now a short handoff (360 words, was 1,568): the launch steps live in the `slurm-launcher` agent, so they load only in the background agent and not in your main session. It also covers relaunching a failed job.
+- The launcher commits with the new `slurm_git_push` tool instead of Bash (background agents can't ask for Bash permission, and git was denied in half of the benchmark runs), cancels a smoke test that hasn't started after 10 minutes instead of waiting, only reuses a script that runs the requested command, and is done only once the real run is submitted.
+### Added
+- `slurm_git_push`: commit and push launch files only; refuses training code, configs and data.
+
 ## [0.7.1] - 2026-12-22
 ### Added
 - `slurm_submit` takes `array` (`--array`), `export` (environment variables) and `keep_script_output`. Found on a real launch: a job array that set its sweep through an environment variable could not be submitted through the tool.

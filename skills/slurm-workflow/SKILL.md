@@ -29,7 +29,8 @@ If `slurm_check` fails to connect: ssh must work without a password prompt (a ke
 | Intent | Tool |
 |---|---|
 | Is the cluster reachable? | `slurm_check` |
-| "Launch / run / start <training>" (with or without a script) | `slurm-launch`: smoke test if nothing is measured, `slurm_plan`, then `slurm_submit` with its arguments |
+| "Launch / run / start <training>" (with or without a script) | `slurm-launch`: hands the launch to the background `slurm-launcher` agent (smoke test, `slurm_plan`, `slurm_submit`) and relays its summary |
+| "My job failed, fix it and rerun" | `slurm-launch` with the failed job id: the launcher reads why, fixes launch files, relaunches; code errors come back to you |
 | Submit `scripts/train.sbatch` for project `vision` | `slurm_plan` first, then `slurm_submit` with `script: "scripts/train.sbatch"`, `remote_dir: "~/workdir/vision"` and the plan's arguments |
 | What's running? | `slurm_queue` (add `project` to filter) |
 | How is training going? | `slurm_progress` (see the `slurm-watch` skill) |
