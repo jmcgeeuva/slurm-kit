@@ -19,13 +19,14 @@ from datetime import datetime
 import os
 import re
 import shlex
+import statistics
 import subprocess
 import sys
 import time
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 HIGH, LOW = 0, 500000
 JOBID = re.compile(r"^\d+(?:_\d+)?$")
@@ -656,6 +657,13 @@ def su_per_hour(weights, cpus, mem_gb, ngpu, gtype):
     return weights.get("cpu", 0.0) * (cpus or 1) + weights.get("mem", 0.0) * (mem_gb or 0) + g * ngpu, True
 
 
+GPU_MARGIN = 0.05  # measured GPU memory peaks are high-water marks; a CUDA OOM fails at once, not silently
+
+
+def gpu_need(peak):
+    return max(peak * (1 + GPU_MARGIN), peak + 2)
+
+
 SHORT_PART = re.compile(r"interactive|debug|devel|^dev|test", re.I)
 
 
@@ -666,7 +674,7 @@ def gpu_fit(name, used, ngpu, gm, gu, cpu_p90, cfg, cands, waits, notes, own_par
     """
     if not gm:
         return "need gpumem data"
-    need = max(gm * 1.2, gm + 2)
+    need = gpu_need(gm)
     n = ngpu
     if ngpu > 1 and gu is not None and gu < 50:
         n = max(1, -(-int(ngpu * gu) // 70))
@@ -732,18 +740,59 @@ def sacct_days(fields, days, cfg, extra=""):
     return "\n".join(lines)
 
 
+SBATCH_VALUE_OPTS = {"-p", "-A", "-J", "-t", "-c", "-o", "-e", "-a", "-d", "-G", "-C", "-w", "-x", "-n", "-N",
+                     "-q", "-D", "--partition", "--account", "--job-name", "--time", "--cpus-per-task", "--output",
+                     "--error", "--array", "--dependency", "--gres", "--constraint", "--mem", "--nice", "--export",
+                     "--qos", "--chdir", "--nodelist", "--exclude", "--gpus", "--ntasks"}
+PLUGIN_EXPORTS = {"SLURM_KIT_OUT", "RIVANNA_OUT"}
+
+
+def submit_variant(line, script=None, script_args=None, export=None):
+    """What a submission ran, ignoring resources: (script file name, its arguments, exported variables).
+    From an sbatch command line (sacct SubmitLine), or from the given parts."""
+    if line is not None and script is None:
+        try:
+            words = shlex.split(line)
+        except ValueError:
+            words = line.split()
+        if "sbatch" not in [w.split("/")[-1] for w in words]:
+            return None
+        words = words[[w.split("/")[-1] for w in words].index("sbatch") + 1:]
+        export, rest, i = {}, [], 0
+        while i < len(words):
+            w = words[i]
+            if w.startswith("-") and not rest:
+                key = w.split("=", 1)[0]
+                val = w.split("=", 1)[1] if "=" in w else (words[i + 1] if key in SBATCH_VALUE_OPTS and i + 1 < len(words) else None)
+                if key == "--export" and val:
+                    export.update(kv.split("=", 1) for kv in val.split(",") if "=" in kv)
+                i += 1 if "=" in w or key not in SBATCH_VALUE_OPTS else 2
+                continue
+            rest.append(w)
+            i += 1
+        if not rest:
+            return None
+        script, script_args = rest[0], rest[1:]
+    if not script:
+        return None
+    ex = tuple(sorted((k, str(v)) for k, v in (export or {}).items() if k not in PLUGIN_EXPORTS))
+    return (script.split("/")[-1], tuple(str(a) for a in (script_args or [])), ex)
+
+
 def read_usage(cfg, ids=None, days=7):
     """Per-job usage from sacct: requested vs peak memory, CPU time, GPUs, GPU memory/utilization."""
-    fields = "JobID,JobName,State,Elapsed,Timelimit,AllocCPUS,TotalCPU,ReqMem,MaxRSS,AllocTRES,TRESUsageInMax,Partition"
+    fields = "JobID,JobName,State,Elapsed,Timelimit,AllocCPUS,TotalCPU,ReqMem,MaxRSS,AllocTRES,TRESUsageInMax,Partition,SubmitLine"
     out = (run(f"sacct -u $USER -j {','.join(ids)} -n -P --format={fields}", cfg, timeout=120) if ids
            else sacct_days(fields, days, cfg))
     jobs = {}
     for line in out.splitlines():
         f = line.split("|")
-        if len(f) < 11:
+        # a SubmitLine with --wrap can span lines; its continuation lines are not job records
+        if len(f) < 11 or not re.match(r"^\d+(?:_\d+|_\[[^]]*\])?(?:\.[\w-]+)?$", f[0]):
             continue
         jid, name, state, elapsed, limit, cpus, totcpu, reqmem, maxrss, alloc, usage = f[:11]
         partition = f[11] if len(f) > 11 else ""
+        submit = "|".join(f[12:]) if len(f) > 12 else ""
         base, step = (jid.split(".", 1) + [""])[:2]
         j = jobs.setdefault(base, {"id": base, "rss": 0.0, "gpumem": 0.0, "gpuutil": None})
         if not step:
@@ -751,7 +800,8 @@ def read_usage(cfg, ids=None, days=7):
                      cpus=int(cpus or 0), cpu_used=to_sec(totcpu) or 0,
                      req_mem=to_gb(tres(alloc, "mem") or reqmem.rstrip("n").rstrip("c")),
                      gpus=int(tres(alloc, "gres/gpu") or 0),
-                     partition=partition.split(",")[0],
+                     partition=partition.split(",")[0], variant=submit_variant(submit),
+                     task=base.split("_", 1)[1] if "_" in base and base.split("_", 1)[1].isdigit() else None,
                      gtype=(re.search(r"gres/gpu:([\w.-]+)=", alloc or "") or [None, None])[1])
         rss = to_gb(maxrss) or to_gb(tres(usage, "mem") or "")
         if rss:
@@ -916,7 +966,7 @@ def t_efficiency(args, cfg):
     return ("Totals: " + "; ".join(summary) + ".\n\n" + table(head, rows) +
             f"\n\nSized as: --mem = largest peak × {1 + headroom:.1f} (at least peak + 2G); --cpus-per-task from the "
             "90th-percentile CPU use × 1.5; --time = longest run × 1.5, rounded up to 15 min. GPU memory/utilization "
-            "are high-water marks; → --gres = of the partitions and GPU types you have used, the one whose memory holds the peak × 1.2 (at "
+            "are high-water marks; → --gres = of the partitions and GPU types you have used, the one whose memory holds the peak + 5% (at "
             "least peak + 2G), preferring the fastest-starting wait range for you (≤15 min, ≤1 h, ≤4 h; from at least 3 of "
             "your jobs) and then the smallest such GPU; interactive/debug partitions only if the job already used them; "
             "fewer GPUs only when "
@@ -1171,7 +1221,7 @@ def measured_need(jobs, name, ids, headroom):
     if busy:
         need["cpus"] = max(1, -(-int(pct(busy, 0.9) * 1.5 * 100) // 100))
     if gpumem:
-        need["gpu_mem"] = max(gpumem * (1 + headroom), gpumem + 2)
+        need["gpu_mem"] = gpu_need(gpumem)
     utils = [j["gpuutil"] / max(j["gpus"], 1) for j in runs if j.get("gpuutil") is not None and j["gpus"]]
     if utils and max(utils) < 10:
         need["util_note"] = (f"the measured runs barely used the GPU (≤{max(utils):.0f}% per GPU): check that the "
@@ -1183,13 +1233,73 @@ def measured_need(jobs, name, ids, headroom):
     return need
 
 
+def task_groups(jobs, headroom, max_groups=3):
+    """Array tasks sized from their own past runs, merged into at most max_groups requests
+    (contiguous in memory need, choosing the split that requests the least memory over time)."""
+    by = defaultdict(list)
+    for j in jobs.values():
+        if j.get("task") is not None and j.get("name") and j.get("elapsed") and j["state"] in ("COMPLETED", "TIMEOUT"):
+            by[int(j["task"])].append(j)
+    if len(by) < 2:
+        return None
+    per = []
+    for t, js in by.items():
+        nd = measured_need({j["id"]: j for j in js}, None, [], headroom) or {}
+        if nd.get("mem"):
+            per.append((nd["mem"], t, nd, statistics.median(j["elapsed"] for j in js)))
+    if len(per) < 2:
+        return None
+    per.sort()
+    n = len(per)
+    cost = lambda a, b: per[b - 1][0] * sum(x[3] for x in per[a:b])  # GB-seconds if per[a:b] all get the max
+    best = (cost(0, n), [(0, n)])
+    for k in range(2, max_groups + 1):
+        def splits(start, left):
+            if left == 1:
+                yield [(start, n)]
+                return
+            for cut in range(start + 1, n - left + 2):
+                for rest in splits(cut, left - 1):
+                    yield [(start, cut)] + rest
+        for parts in splits(0, k):
+            c = sum(cost(a, b) for a, b in parts)
+            if c < best[0] * 0.95:  # another group must save at least 5%
+                best = (c, parts)
+    groups = []
+    for a, b in best[1]:
+        chunk = per[a:b]
+        groups.append({"tasks": sorted(x[1] for x in chunk), "runs": sum(x[2]["runs"] for x in chunk),
+                       "peak": max(x[0] for x in chunk) / (1 + headroom), "mem": max(x[0] for x in chunk),
+                       "cpus": max(x[2].get("cpus") or 1 for x in chunk),
+                       "gpu_mem": max((x[2].get("gpu_mem") or 0) for x in chunk) or None,
+                       "time": max((x[2].get("time") or 0) for x in chunk) or None})
+    one = cost(0, n)
+    return {"groups": groups, "saving": 1 - best[0] / one if one else 0}
+
+
+def array_spec(tasks):
+    out, i = [], 0
+    while i < len(tasks):
+        j = i
+        while j + 1 < len(tasks) and tasks[j + 1] == tasks[j] + 1:
+            j += 1
+        out.append(str(tasks[i]) if i == j else f"{tasks[i]}-{tasks[j]}")
+        i = j + 1
+    return ",".join(out)
+
+
 def t_plan(args, cfg):
     headroom = float(args.get("headroom", 0.2))
     ids = [str(i) for i in args.get("job_ids", []) if JOBID.match(str(i))]
     name = args.get("name")
     need = {}
+    jobs, variant = {}, None
     if ids or name:
-        need = measured_need(read_usage(cfg, ids, int(args.get("days", 90))), name, ids, headroom) or {}
+        jobs = read_usage(cfg, ids, int(args.get("days", 90)))
+        if args.get("script") and (args.get("script_args") or args.get("export") or args.get("by_task")):
+            variant = submit_variant(None, args["script"], args.get("script_args"), args.get("export"))
+            jobs = {k: j for k, j in jobs.items() if j.get("variant") == variant and (not name or j.get("name") == name)}
+        need = measured_need(jobs, name, ids, headroom) or {}
     src = need.get("source", "no measured runs")
     given = {k: args[k] for k in ("gpus", "gpu_mem", "cpus_per_task", "mem", "time") if args.get(k) not in (None, "")}
     n = int(given.get("gpus") or need.get("gpus") or 1)
@@ -1201,7 +1311,7 @@ def t_plan(args, cfg):
              table(["", "Value", "From"], [
                  ("GPUs", n, "given" if "gpus" in given else src),
                  ("GPU memory per GPU", f"≥ {gmem:.0f}G" if gmem else "unknown (any GPU)",
-                  "given" if "gpu_mem" in given else (src + f", peak × {1 + headroom:.1f}" if gmem else "-")),
+                  "given" if "gpu_mem" in given else (src + ", peak + 5% (at least + 2G)" if gmem else "-")),
                  ("--cpus-per-task", cpus or "script/default", "given" if "cpus_per_task" in given else
                   (src + ", 90th pct busy cores × 1.5" if cpus else "-")),
                  ("--mem", f"{mem:.0f}G" if mem else "script/default", "given" if "mem" in given else
@@ -1211,6 +1321,24 @@ def t_plan(args, cfg):
     for k in ("time_note", "util_note"):
         if need.get(k):
             lines.append(f"Note: {need[k]}.")
+    if variant and not need:
+        lines.append("No past runs with this script, these arguments and these environment variables.")
+    if args.get("by_task"):
+        tg = task_groups(jobs, headroom) if jobs else None
+        if not tg:
+            lines.append("Per-task sizing: needs past runs of at least two array tasks of this same script, arguments "
+                         "and environment variables; sizing the whole array as one.")
+        else:
+            rows = [(array_spec(g["tasks"]), g["runs"], f"{g['peak']:.1f}G", f"{-(-g['mem'] // 1):.0f}G",
+                     f"{g['gpu_mem']:.0f}G" if g["gpu_mem"] else "-", g["cpus"], fmt_time(g["time"]) if g["time"] else "-")
+                    for g in tg["groups"]]
+            lines += ["", "## Per-task sizing (each array task from its own past runs)",
+                      table(["Tasks (array)", "Runs", "Peak mem", "→ --mem", "→ GPU mem", "→ CPUs", "→ --time"], rows),
+                      (f"Requests ≈{tg['saving'] * 100:.0f}% less memory over time than sizing every task for the largest. "
+                       if tg["saving"] >= 0.05 else "") +
+                      "Submit each row as its own array: call slurm_plan with that row's gpu_mem, mem, cpus_per_task and "
+                      "time, then slurm_submit with its arguments and array set to the row's tasks. Tasks with no past "
+                      "run go in the last row."]
     if not need and not given:
         lines.append("No measurements: run a smoke test first (slurm-launch skill) or pass gpu_mem/mem/cpus_per_task "
                      "estimated from the code.")
@@ -2117,13 +2245,19 @@ TOOLS = {
                    "names) and your own queue waits. Returns slurm_submit arguments that submit to all fitting "
                    "partitions at once (with --constraint when needed) plus --mem, --cpus-per-task and --time, the SU cost per hour "
                    "from the partitions' billing weights, and a GPU-slice (MIG) alternative when the run fits one. Pass "
-                   "gpu_mem/mem/cpus_per_task/time to override, e.g. estimates from the code when nothing was measured.",
+                   "gpu_mem/mem/cpus_per_task/time to override, e.g. estimates from the code when nothing was measured. "
+                   "For job arrays whose tasks differ (models, inputs), by_task sizes each task from its own past runs.",
                    S(name={"type": "string", "description": "job name whose past runs to measure"},
                      job_ids={"type": "array", "items": {"type": "string"}, "description": "e.g. the smoke-test job"},
                      days={"type": "integer", "default": 90}, gpus={"type": "integer"},
                      gpu_mem={"type": "number", "description": "GB needed per GPU"}, cpus_per_task={"type": "integer"},
                      mem={"type": "string"}, time={"type": "string"}, headroom={"type": "number", "default": 0.2},
-                     script={"type": "string", "description": "for a scheduler start estimate"},
+                     script={"type": "string", "description": "for a scheduler start estimate; with script_args/export, "
+                             "only past runs of this script with these arguments and variables are measured"},
+                     script_args={"type": "array", "items": {"type": "string"}},
+                     export={"type": "object", "additionalProperties": {"type": "string"}},
+                     by_task={"type": "boolean", "description": "job arrays: size each array task from its own past runs "
+                              "and group them into at most 3 requests (needs script, plus script_args/export as submitted)"},
                      remote_dir={"type": "string"},
                      light={"type": "boolean", "description": "inference, evaluation or a small model: GPU slices "
                             "(MIG) may run it, so include them in the request"},

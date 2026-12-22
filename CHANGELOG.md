@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.9.0] - 2026-12-22
+### Added
+- `slurm_plan` measures only past runs of the same submission when given `script` with `script_args`/`export` (read from sacct's SubmitLine), so a sweep is sized from that sweep and not from every job sharing its name.
+- `slurm_plan by_task: true` sizes each array task from its own past runs and groups the tasks into at most 3 requests, one array per group.
+### Changed
+- GPU memory is sized as the measured peak + 5% (at least + 2G) instead of × 1.2: a peak is already a high-water mark, and the wider margin pushed 41G jobs off 48G GPUs onto ones that bill 2–4× more.
+### Fixed
+- Usage reads skip continuation lines of multi-line submit commands.
+
 ## [0.8.0] - 2026-12-22
 ### Changed
 - `slurm-launch` is now a short handoff (360 words, was 1,568): the launch steps live in the `slurm-launcher` agent, so they load only in the background agent and not in your main session. It also covers relaunching a failed job.
