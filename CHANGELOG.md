@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.14.1] - 2026-12-22
+### Fixed
+- One CPU is no longer forced on tasks that are faster with more. When a task's runs at N CPUs took ≥ 1.2× as long as its runs with more CPUs, `slurm_plan` requests the smallest CPU count that was faster. CPU usage alone couldn't show this: in a real sweep, tasks at 1 CPU used only 0.4–0.9 of it, yet took 1.6–3× as long as with 2–4 CPUs, and two of them hit their time limit.
+- `--time` comes from runs with the CPU count being requested (when there are at least two). It is the longest × 1.5, with at least 15 minutes of slack, so one slow run doesn't hit the limit.
+
 ## [0.14.0] - 2026-12-22
 ### Added
 - Fast-failure limit. `slurm_submit` refuses a job after `max_fast_failures` submissions in a row (default 2; `0` turns it off) failed within 10 minutes without a task completing. It refuses until the user asks for it in their own words (`user_request`). Submissions that were only cancelled don't count. This stops a session from resubmitting the same failing job over and over.

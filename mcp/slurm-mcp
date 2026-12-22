@@ -26,7 +26,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "0.14.0"
+VERSION = "0.14.1"
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 HIGH, LOW = 0, 500000
 JOBID = re.compile(r"^\d+(?:_\d+)?$")
@@ -1369,6 +1369,10 @@ def measured_need(jobs, name, ids, headroom):
             need["mem"] = max(need["mem"], max(j["req_mem"] or 0 for j in ooms) * 1.5)
     if busy:
         need["cpus"] = cpus_for(pct(busy, 0.9), gpu=ngpu > 0)
+        more = cpu_starved(runs, need["cpus"])
+        if more:
+            need["cpus"], need["cpu_note"] = more
+
     if gpumem:
         need["gpu_mem"] = gpu_need(gpumem)
     utils = [j["gpuutil"] / max(j["gpus"], 1) for j in runs if j.get("gpuutil") is not None and j["gpus"]]
@@ -1377,8 +1381,13 @@ def measured_need(jobs, name, ids, headroom):
                              "code runs on the GPU, and move CPU-only work to a CPU job before launching")
     if not ids:
         if any(j["state"] == "TIMEOUT" for j in runs):
-            need["time_note"] = "some runs hit the time limit: use a chain (slurm-chain)"
-        need["time"] = max(j["elapsed"] for j in runs) * 1.5
+            need["time_note"] = ("some runs hit the time limit; the new limit counts them. If the work itself is longer "
+                                 "than a partition allows, use a chain (slurm-chain)")
+        # time from runs with the CPU count being requested (fewer CPUs can mean slower runs), when there are some
+        c = need.get("cpus")
+        same = [j for j in runs if c and j.get("cpus") == c]
+        longest = max(j["elapsed"] for j in (same if len(same) >= 2 else runs))
+        need["time"] = max(longest * 1.5, longest + 15 * 60)  # at least 15 min of slack: one slow run fits
     return need
 
 
@@ -1395,6 +1404,32 @@ def gpu_types_failed(jobs, name, part_types=None):
     done = {t for t, j in runs if t and j["state"] in ("COMPLETED", "TIMEOUT")}
     fail = {t for t, j in runs if t and j["state"] == "FAILED" and (j.get("elapsed") or 0) < 120}
     return fail - done, done
+
+
+def cpu_starved(runs, c):
+    """(cpus, note) when runs at c CPUs ran >= 20% slower than runs of the same task with more CPUs. Busy cores alone
+    can't show this: in a real sweep, tasks at 1 CPU used only 0.4-0.9 of it yet took 1.6-3x as long (helper
+    processes such as data-loader workers wait for the one core). Returns the smallest larger CPU count among the
+    faster runs, else None."""
+    by = defaultdict(list)
+    for j in runs:
+        if j.get("elapsed") and j.get("cpus"):
+            by[j.get("task")].append(j)
+    ratios, faster = [], set()
+    for js in by.values():
+        at = [j for j in js if j["cpus"] == c]
+        above = [j for j in js if j["cpus"] > c]
+        if not at or not above:
+            continue
+        r = statistics.median(j["elapsed"] for j in at) / statistics.median(j["elapsed"] for j in above)
+        ratios.append(r)
+        if r >= 1.2:
+            faster |= {j["cpus"] for j in above}
+    if ratios and statistics.median(ratios) >= 1.2 and faster:
+        n = min(faster)
+        return n, (f"runs at {c} CPU{'s' if c > 1 else ''} took {statistics.median(ratios):.1f}× as long as runs of "
+                   f"the same tasks with more CPUs: --cpus-per-task {n}")
+    return None
 
 
 def alloc_fail_floors(jobs, cfg):
@@ -1532,17 +1567,18 @@ def t_plan(args, cfg):
                  ("GPU memory per GPU", f"≥ {gmem:.0f}G" if gmem else ("-" if n == 0 else "unknown (any GPU)"),
                   "given" if "gpu_mem" in given else (src + ", peak + 5% (at least + 2G)" if gmem else "-")),
                  ("--cpus-per-task", cpus or "script/default", "given" if "cpus_per_task" in given else
-                  (src + (", about one busy core (single-threaded)" if cpus0 == 1 else ", 90th pct busy cores × 1.5") if cpus else "-")),
+                  (src + (", faster with more CPUs (see note)" if need.get("cpu_note") else
+                          ", about one busy core (single-threaded)" if cpus0 == 1 else ", 90th pct busy cores × 1.5") if cpus else "-")),
                  ("--mem", f"{mem:.0f}G" if mem else "script/default", "given" if "mem" in given else
                   (src + f", peak × {1 + need.get('margin', headroom):.1f}" if mem else "-")),
                  ("--time", fmt_time(tsec) if tsec else "script/default", "given" if "time" in given else
-                  (src + ", longest × 1.5" if tsec else "-"))])]
+                  (src + ", longest × 1.5 (at least + 15 min)" if tsec else "-"))])]
     if safe:
         lines[1] = (lines[1].replace("longest × 1.5", "longest × 2")
                     .replace(", about one busy core (single-threaded)", ", 1 busy core + 1 (safe mode)")
                     .replace(", 90th pct busy cores × 1.5", ", 90th pct busy cores × 1.5, then × 1.5 (safe mode)")
                     .replace("peak + 5% (at least + 2G)", "peak + 5% (at least + 2G), + 15% (safe mode)"))
-    for k in ("time_note", "util_note", "alloc_note"):
+    for k in ("time_note", "util_note", "alloc_note", "cpu_note"):
         if need.get(k):
             lines.append(f"Note: {need[k]}.")
     if safe_note:
