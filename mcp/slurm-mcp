@@ -74,6 +74,10 @@ def run(cmd, cfg, timeout=60):
         raise ClusterError(str(e))
     if p.returncode:
         msg = (p.stderr or p.stdout).strip()
+        if re.search(r"Resource temporarily unavailable|Cannot allocate memory|fork: retry|Error creating thread", msg):
+            raise ClusterError("The cluster's login node is out of processes or memory right now, so commands there "
+                               "fail. Try again in a few minutes (a new connection may reach a different login node). "
+                               "Details: " + msg.splitlines()[-1][:200])
         if host != "local" and p.returncode == 255:
             msg += ("\n(ssh could not connect. Check that `ssh " + host + "` works without a "
                     "password prompt, e.g. a key plus ControlMaster, and that any VPN is up.)")
