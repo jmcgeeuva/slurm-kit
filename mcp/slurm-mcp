@@ -65,9 +65,9 @@ def run(cmd, cfg, timeout=60):
     if host == "demo":
         return demo(cmd)
     argv = ["bash", "-lc", cmd] if host == "local" else \
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host, cmd]
+        ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host, cmd]
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise ClusterError(f"timed out after {timeout}s: {cmd}")
     except FileNotFoundError as e:
@@ -558,7 +558,7 @@ def t_git_push(args, cfg):
         raise ClusterError("give paths: the launch files to commit")
 
     def git(*a):
-        r = subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, timeout=120)
+        r = subprocess.run(["git", "-C", str(repo), *a], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
         if r.returncode:
             raise ClusterError(f"git {a[0]}: {(r.stderr or r.stdout).strip()}")
         return r.stdout.strip()
@@ -569,10 +569,10 @@ def t_git_push(args, cfg):
     sha = git("rev-parse", "--short", "HEAD")
     if not git("remote"):
         return f"Commit {sha} ({'new' if staged else 'nothing new to commit'}). The repo has no remote, so the cluster copy won't update."
-    up = subprocess.run(["git", "-C", str(repo), "push"], capture_output=True, text=True, timeout=180)
+    up = subprocess.run(["git", "-C", str(repo), "push"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
     if up.returncode:
         up = subprocess.run(["git", "-C", str(repo), "push", "-u", "origin", git("branch", "--show-current")],
-                            capture_output=True, text=True, timeout=180)
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
     if up.returncode:
         raise ClusterError(f"commit {sha} made, push failed: {(up.stderr or up.stdout).strip()}")
     return f"Commit {sha} ({'new: ' + ', '.join(staged.splitlines()) if staged else 'nothing new to commit'}), pushed."

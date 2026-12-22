@@ -7,6 +7,8 @@
 ### Changed
 - GPU memory is sized as the measured peak + 5% (at least + 2G) instead of × 1.2: a peak is already a high-water mark, and the wider margin pushed 41G jobs off 48G GPUs onto ones that bill 2–4× more.
 ### Fixed
+- Cluster commands no longer inherit the server's input: `ssh` (and other commands) could read and swallow a tool call that arrived while another was running, which then hung until the client gave up after 30 minutes. `ssh -n` and an empty stdin for every command; regression test in `tests/test_mcp_stdin.py`.
+- A login node out of processes or memory gives a clear error at once.
 - The launcher and triage agents are no longer forced into the background: run that way, a session with nothing else to do could end before the launcher reported back, and the launch was lost. The main agent backgrounds them only when it has other work.
 - `slurm_plan` and `slurm_submit` accept `script_args` as one string and `export` as `K=V,K2=V2`.
 - Usage reads skip continuation lines of multi-line submit commands.
