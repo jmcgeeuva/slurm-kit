@@ -14,6 +14,7 @@ Smaller, accurate requests start sooner (the scheduler and backfill fit them int
 ## 1. Measure
 
 - If the user pasted an email or a job id: `slurm_efficiency job_ids: ["<id>"]` for that job (an array id covers all its tasks), then `slurm_efficiency name: "<job name>"` for every run in the window (`days: 30` for more history).
+- How many SUs were used (per job, this year): `slurm_su` (`since: "2026-01-01"`), not `slurm_efficiency`.
 - For a general review: `slurm_efficiency` (default 7 days, sorted by unused memory-hours).
 
 ## 2. Read it with care

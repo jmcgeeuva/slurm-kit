@@ -274,6 +274,12 @@ def demo(cmd):
         return DEMO_SCALE
     if cmd.startswith("sacct") and "-j 4220" in cmd and "StdOut" in cmd:
         return "".join(f"4220{k}|vit-smoke|/scratch/demo/out/vision/logs/%x_%j.out\n" for k in (1, 2, 3))
+    if cmd.startswith("sacct") and "ElapsedRaw" in cmd:
+        return "".join(f"{43000 + i}|{n}|2026-{m:02d}-1{i % 9}T09:00:00|{el}|billing={b},cpu=8,{"gres/gpu=1," if p == "gpu" else ""}mem=64G,node=1|{p}\n"
+                       for i, (n, m, el, b, p) in enumerate(
+                           [("vit-pretrain", 10, 86400, 520, "gpu"), ("vit-pretrain", 11, 72000, 520, "gpu"),
+                            ("eval-suite", 11, 1800, 210, "gpu"), ("eval-suite", 12, 1700, 210, "gpu"),
+                            ("clip-b200", 12, 30000, 1300, "gpu"), ("prep", 12, 3600, 8, "standard")]))
     if cmd.startswith("sacct") and "MaxRSS" in cmd:
         return DEMO_EFF
     if cmd.startswith("sacct"):
@@ -1350,6 +1356,66 @@ def t_plan(args, cfg):
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------- service units
+
+def t_su(args, cfg):
+    """SUs your jobs used: Slurm's billing rate (AllocTRES billing=) times run time, from one light sacct query."""
+    since = args.get("since")
+    if since:
+        try:
+            start = datetime.fromisoformat(since)
+        except ValueError:
+            raise ClusterError("since must be a date like 2026-01-01")
+        days = max(1, (datetime.now() - start).days + 1)
+    else:
+        start, days = None, int(args.get("days", 30))
+    out = sacct_days("JobIDRaw,JobName,Start,ElapsedRaw,AllocTRES,Partition", days, cfg, extra="-X")
+    seen, runs, no_billing = set(), [], 0
+    for line in out.splitlines():
+        f = line.split("|")
+        if len(f) < 6 or f[0] in seen or not f[3].isdigit() or int(f[3]) == 0:
+            continue
+        seen.add(f[0])
+        if start and f[2][:10] < start.date().isoformat():
+            continue
+        b = tres(f[4], "billing")
+        if b is None:
+            no_billing += 1
+            continue
+        runs.append({"name": f[1], "month": f[2][:7], "part": f[5].split(",")[0],
+                     "gpu": "gres/gpu" in f[4], "su": float(b) * int(f[3]) / 3600})
+    if not runs:
+        return ("No finished or running jobs with a billing rate in that window." +
+                (f" {no_billing} jobs had no billing= in their accounting: this site may not track SUs in Slurm."
+                 if no_billing else ""))
+    su = sorted(r["su"] for r in runs)
+    total = sum(su)
+    window = f"since {start.date()}" if start else f"last {days} days"
+    out = [f"## SUs used ({window}, by job start)",
+           table(["", "SUs"], [("Total", f"{total:,.0f}"), ("Jobs", f"{len(su):,}"), ("Mean per job", f"{total / len(su):,.0f}"),
+                               ("Median per job", f"{(su[(len(su) - 1) // 2] + su[len(su) // 2]) / 2:,.0f}"), ("90th percentile", f"{pct(su, 0.9):,.0f}"),
+                               ("Largest job", f"{su[-1]:,.0f}"),
+                               ("GPU jobs", f"{sum(r['su'] for r in runs if r['gpu']):,.0f} "
+                                            f"({sum(r['gpu'] for r in runs):,} jobs)")])]
+    top = int(args.get("top", 10))
+    for key, title in (("part", "Partition"), ("name", "Job name"), ("month", "Month")):
+        agg = defaultdict(lambda: [0.0, 0])
+        for r in runs:
+            agg[r[key]][0] += r["su"]
+            agg[r[key]][1] += 1
+        items = sorted(agg.items()) if key == "month" else sorted(agg.items(), key=lambda x: -x[1][0])[:top]
+        if key == "month" and len(items) < 2:
+            continue
+        out += ["", f"## By {title.lower()}", table([title, "SUs", "Share", "Jobs", "Mean per job"],
+                    [(k, f"{v:,.0f}", f"{v / total:.0%}", f"{c:,}", f"{v / c:,.0f}") for k, (v, c) in items])]
+    out.append("\nSUs here are Slurm's accounting: each job's billing rate (the partition's TRESBillingWeights applied "
+               "to its CPUs, memory and GPUs) times its run time. Your site's allocation ledger may charge by its own "
+               "rules, so the balance it shows can differ.")
+    if no_billing:
+        out.append(f"{no_billing} jobs had no billing rate recorded and are not counted.")
+    return "\n".join(out)
+
+
 # ---------------------------------------------------------------- multi-GPU scaling check
 
 TS_RX = re.compile(r"(\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d)")
@@ -1984,6 +2050,11 @@ TOOLS = {
                            per_gpu_batch={"type": "boolean", "default": True,
                                           "description": "each GPU keeps the same batch size (usual DDP)"},
                            total_steps={"type": "number"}, total_samples={"type": "number"}), "required": ["job_ids"]}),
+    "slurm_su": (t_su, "Service units (SUs) your jobs used: total, mean/median/90th percentile per job, and by "
+                 "partition, job name and month, from Slurm's billing rate × run time. Separate from slurm_efficiency "
+                 "and cheap: one sacct read with six fields.",
+                 S(days={"type": "integer", "default": 30}, since={"type": "string", "description": "e.g. 2026-01-01"},
+                   top={"type": "integer", "default": 10})),
     "slurm_waits": (t_waits, "How long your jobs waited in the queue, from your own accounting history: median and "
                     "90th-percentile wait by partition and GPU type/count, and by requested time limit. Use it to choose "
                     "a GPU type or time limit that starts sooner, and to show the effect of right-sizing.",
@@ -2002,7 +2073,7 @@ TOOLS = {
                             "lower_rest": {"type": "boolean"}, "dry_run": {"type": "boolean"}})),
 }
 READ_ONLY = {"slurm_check", "slurm_queue", "slurm_history", "slurm_tail", "slurm_progress",
-             "slurm_availability", "slurm_doctor", "slurm_efficiency", "slurm_scaling", "slurm_waits", "slurm_plan"}
+             "slurm_availability", "slurm_doctor", "slurm_efficiency", "slurm_scaling", "slurm_waits", "slurm_plan", "slurm_su"}
 
 
 # ---------------------------------------------------------------- MCP stdio

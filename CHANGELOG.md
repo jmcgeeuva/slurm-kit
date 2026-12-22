@@ -5,6 +5,7 @@
 - `slurm_scaling`: compares short test runs at different GPU counts (throughput from the log, speedup, efficiency, GPU use) and recommends the largest count still scaling at ≥80%; optional time limit from `total_steps`/`total_samples`. `slurm-launch` runs it before giving a run more than one GPU.
 - Idle-GPU guard: `slurm_doctor` lists running GPU jobs that never touched their GPU, are idle now or run under 15% per GPU, with a likely fix; `slurm_progress` shows current GPU use per job. `gpu_idle_hours` config tracks a site's idle limit. `slurm-launch` splits long CPU-only setup into a CPU job first.
 - SU cost in `slurm_plan`: SU per hour per GPU type from `TRESBillingWeights`, the cost for the full time limit, near-ties ranked to the cheaper GPU, and `max_su_per_hour`.
+- `slurm_su`: SUs used per job and in total (by partition, job name and month), separate from `slurm_efficiency`.
 - GPU slices (MIG) in `slurm_plan`: offered as an alternative when a 1-GPU run fits a slice; included in the request with `light: true`.
 ### Fixed
 - GPU type names that start with a digit (MIG slices such as `1g.24gb`) are parsed correctly.
