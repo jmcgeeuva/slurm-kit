@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.11.0] - 2026-12-22
+### Added
+- Repeated progress updates turn themselves off. `slurm_progress` ends with a `WATCH:` line, and `slurm-watch` acts on it:
+  - `continue` while a job runs;
+  - `stop` once every job has finished (or only jobs that can never start are left);
+  - `pause <minutes>` while only queued jobs remain. It replaces the recurring updates with one check around Slurm's predicted start (capped by `watch_max_pause_hours`, default 6), and restarts them when a job is running.
+- Config: `watch_auto_stop` (default `true`; `false` keeps updates running until you stop them), `watch_recheck_minutes`, `watch_max_pause_hours`.
+### Changed
+- `slurm_progress` makes three cluster calls however many jobs run (one `squeue`, one batched log read, one `sstat`), instead of two more per running job.
+### Fixed
+- GPU use for array tasks in `slurm_progress` and `slurm_doctor`: `sstat` names them by raw job id, so they always showed as unknown.
+
 ## [0.10.0] - 2026-12-22
 ### Changed
 - Single-threaded jobs get 1 CPU: when the 90th-percentile busy cores is at most 1.15 (1.35 for GPU jobs, where the GPU does the work), `slurm_plan` and `slurm_efficiency` request 1 CPU instead of rounding 1.05 × 1.5 up to 2.

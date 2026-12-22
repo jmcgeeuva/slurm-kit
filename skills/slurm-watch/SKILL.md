@@ -1,6 +1,6 @@
 ---
 name: slurm-watch
-description: Progress report for running Slurm training jobs - a table of job name, epoch/iteration, loss, status and latest validation, parsed from each job's log. Use when the user asks how training is going, wants a status update on their cluster jobs, or wants periodic progress checks turned on or off.
+description: Progress report for running Slurm training jobs - a table of job name, epoch/iteration, loss, status and latest validation, parsed from each job's log. Use when the user asks how training is going, wants a status update on their cluster jobs, or wants periodic progress checks turned on or off. Repeated checks stop by themselves when every job has finished and pause until the predicted start while only queued jobs remain.
 license: MIT
 ---
 
@@ -19,3 +19,14 @@ If the progress columns show `-`, the log format wasn't recognized: read a few l
 ## Repeating
 
 If the user asks for updates every N hours (default 1) and the client supports scheduled or recurring tasks, schedule one with the prompt "run the slurm-watch check for <project>", run the first check now, and tell them how to stop it. "Stop the updates" means delete that scheduled task. If the client has no scheduling, say so and give one check.
+
+Every `slurm_progress` answer ends with a `WATCH:` line. On a scheduled check, act on it so updates don't run for nothing:
+
+- `WATCH: continue`: keep the recurring updates as they are.
+- `WATCH: stop`: give the final table, say the updates stopped because nothing is left to watch, and delete the recurring task. Add a push notification if the client has one and the user asked to be told when jobs finish.
+- `WATCH: pause <minutes>`: nothing is running and only pending jobs are left. Delete the recurring task and schedule a one-time check in `<minutes>` (around Slurm's predicted start, capped by `watch_max_pause_hours`) with the prompt "run the slurm-watch check for <project>; resume updates every <N> hours if a job is running". Tell the user in one line when the next check is. When it fires:
+  - a job runs: recreate the recurring updates with the original interval;
+  - still only pending jobs: schedule the next one-time check from the new `WATCH: pause`;
+  - nothing left: stop as above.
+
+Users who want updates to keep running regardless can set `slurm_config watch_auto_stop: false`. The line then always reads `continue`. `watch_recheck_minutes` (default 60) sets the pause when Slurm has no start prediction, and `watch_max_pause_hours` (default 6) caps any pause, since jobs often start before the prediction.

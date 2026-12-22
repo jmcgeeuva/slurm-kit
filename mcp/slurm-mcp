@@ -26,7 +26,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "0.10.0"
+VERSION = "0.11.0"
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 HIGH, LOW = 0, 500000
 JOBID = re.compile(r"^\d+(?:_\d+)?$")
@@ -222,6 +222,14 @@ demo users
 
 
 def demo(cmd):
+    if cmd.startswith("date +%Y-%m-%dT%H:%M:%S; squeue"):
+        rows = [f"{r[0]}|{DEMO_NICE.get(r[0], r[1])}|{r[2]}|{r[3]}|{r[4]}|{r[5]}|{r[6]}|{r[7]}|"
+                f"{'gres/gpu:a100:4' if r[0] == '41001' else 'gres/gpu:b200:1' if r[0] == '41010' else 'gres/gpu:a100:4'}|"
+                f"{'2026-12-21T13:40:00' if r[4] == 'PENDING' else '2026-12-21T04:00:00'}|{r[0]}" for r in DEMO_Q]
+        return "2026-12-21T10:00:00\n" + "\n".join(rows) + "\n"
+    if "==P0" in cmd:
+        ids = re.findall(r"scontrol show job '?([\w]+)", cmd)
+        return "".join(f"==P{k}\n" + (DEMO_LOG2 if i == "41010" else DEMO_LOG) + "\n" for k, i in enumerate(ids))
     if "==S0" in cmd:
         return "".join(f"==S{k}\n" + "".join(f"step {s * 50} | loss {2.4 - s * 0.01:.3f} | {r * (1 + s % 3 * 0.01):.1f} samples/s\n"
                                               for s in range(1, 9)) for k, r in enumerate((412.0, 801.5, 1290.0)))
@@ -334,8 +342,11 @@ AGENT_MODELS = ("haiku", "sonnet", "opus", "inherit")  # model for the plugin's 
 
 def t_config(args, cfg):
     keys = ("host", "account", "out_root", "workdir", "gpu_scout", "env_setup", "envs", "scout_min_pending", "gpu_mem",
-            "launch_partitions", "gpu_idle_hours", "launcher_model", "triage_model", "raw_sbatch")
+            "launch_partitions", "gpu_idle_hours", "launcher_model", "triage_model", "raw_sbatch",
+            "watch_auto_stop", "watch_recheck_minutes", "watch_max_pause_hours")
     changes = {k: v for k, v in args.items() if k in keys and v not in (None, "")}
+    if "watch_auto_stop" in changes and not isinstance(changes["watch_auto_stop"], bool):
+        changes["watch_auto_stop"] = str(changes["watch_auto_stop"]).lower() in ("true", "1", "yes", "on")
     if changes.get("gpu_scout") not in (None, "off", "on", "auto"):
         raise ClusterError("gpu_scout must be off, on or auto")
     if changes.get("raw_sbatch") not in (None, "redirect", "allow"):
@@ -1963,12 +1974,12 @@ def idle_gpu_rows(running, cfg, min_minutes=20):
     for l in running:
         f = l.split("|")
         if len(f) >= 5 and sum(gpus(f[2]).values()) and (to_sec(f[3]) or 0) >= min_minutes * 60:
-            gjobs[f[0]] = (f[1], sum(gpus(f[2]).values()), to_sec(f[3]), f[4])
-    act = gpu_activity(cfg, list(gjobs))
+            gjobs[f[0]] = (f[1], sum(gpus(f[2]).values()), to_sec(f[3]), f[4], f[5] if len(f) > 5 else f[0])
+    act = gpu_activity(cfg, [g[4] for g in gjobs.values()])  # sstat names array tasks by their raw job id
     limit = float(cfg.get("gpu_idle_hours") or 0)
     rows = []
-    for jid, (name, n, el, part) in gjobs.items():
-        a = act.get(jid)
+    for jid, (name, n, el, part, raw) in gjobs.items():
+        a = act.get(raw)
         if not a:
             continue
         if a["max"] == 0:
@@ -1998,7 +2009,7 @@ def t_doctor(args, cfg):
         "echo ==Q; squeue -u $USER -h -t PD,R,CF,S -o '%i|%j|%T|%r|%E'; "
         f"echo ==DONE; sacct -u $USER -X -n -P -S now-{days}days "
         "--format=JobID,JobName,State,ExitCode,Elapsed,Timelimit,StdOut; "
-        "echo ==RUN; squeue -u $USER -h -t R -o '%i|%j|%b|%M|%P'", cfg, timeout=90))
+        "echo ==RUN; squeue -u $USER -h -t R -o '%i|%j|%b|%M|%P|%A'", cfg, timeout=90))
     queue = [l.split("|") for l in out["Q"] if l.count("|") >= 4]
     rows_bad, rows_wait = [], []
     for jid, name, state, reason, dep in queue:
@@ -2172,39 +2183,86 @@ def parse_progress(log):
     return prog or "-", loss or "-", val or "-"
 
 
+ACTIVE = ("RUNNING", "COMPLETING", "CONFIGURING", "SUSPENDED")
+
+
+def watch_verdict(jobs, now, cfg):
+    """WATCH line for repeated updates: continue while something runs; pause until the earliest predicted start when
+    only pending jobs are left; stop when nothing is left (or only jobs that can never start)."""
+    if not cfg.get("watch_auto_stop", True):
+        return "WATCH: continue (watch_auto_stop is off, so updates keep running until you stop them)"
+    running = [j for j in jobs if j["state"] in ACTIVE]
+    pending = [j for j in jobs if j["state"] == "PENDING" and "DependencyNeverSatisfied" not in j["reason"]]
+    stuck = [j for j in jobs if j["state"] == "PENDING" and "DependencyNeverSatisfied" in j["reason"]]
+    note = f" {len(stuck)} pending job(s) can never start (DependencyNeverSatisfied): see slurm_doctor." if stuck else ""
+    if running:
+        return f"WATCH: continue ({len(running)} running, {len(pending)} pending)"
+    if not pending:
+        return ("WATCH: stop (nothing running or waiting to run" + ("; the rest can never start)" if stuck else
+                "; all jobs have finished)")) + note
+    cap = float(cfg.get("watch_max_pause_hours", 6)) * 3600
+    starts = []
+    for j in pending:
+        try:
+            starts.append((datetime.strptime(j["start"], "%Y-%m-%dT%H:%M:%S"), j["id"]))
+        except ValueError:
+            pass
+    if starts and now:
+        first, jid = min(starts)
+        wait = max(300.0, (first - now).total_seconds() + 300)  # 5 minutes after the predicted start
+        why = f"Slurm predicts job {jid} starts at {first:%Y-%m-%d %H:%M} cluster time"
+    else:
+        wait = float(cfg.get("watch_recheck_minutes", 60)) * 60
+        why = "Slurm gives no start prediction yet"
+    if wait > cap:
+        wait, why = cap, why + f"; checking after {cap / 3600:g} h anyway, since jobs often start before the prediction"
+    return (f"WATCH: pause {int(round(wait / 60))} (nothing running, {len(pending)} pending; {why}. Check again in "
+            f"about {int(wait // 3600)} h {int(wait % 3600 // 60)} min, and resume regular updates once a job runs)" + note)
+
+
 def t_progress(args, cfg):
-    jobs = read_queue(cfg)
+    # one squeue (states, nice, GPUs, predicted start), one batched log read, one sstat: three cluster calls in all
+    fmt = "%i|%y|%j|%Z|%T|%M|%P|%R|%b|%S|%A"  # %A: raw job id, which sstat uses for array tasks
+    out = run(f'date +%Y-%m-%dT%H:%M:%S; squeue --all -u $USER -h -o "{fmt}"', cfg)
+    lines = out.splitlines()
+    try:
+        now = datetime.strptime(lines[0].strip(), "%Y-%m-%dT%H:%M:%S")
+    except (ValueError, IndexError):
+        now = None
+    jobs = []
+    for line in lines[1:]:
+        p = line.strip().split("|")
+        if len(p) >= 10 and re.match(r"^\d+", p[0]):
+            jobs.append({"id": p[0], "name": p[2], "dir": p[3], "state": p[4], "reason": p[7],
+                         "gpus": sum(gpus(p[8]).values()), "start": p[9], "raw": p[10] if len(p) > 10 else p[0],
+                         "project": project_of(p[3], p[2], cfg)})
     proj = args.get("project")
     if proj:
         jobs = [j for j in jobs if proj.lower() in j["project"].lower()]
-    rows = []
     running = [j["id"] for j in jobs if j["state"] == "RUNNING"]
-    ngpu = {}
+    logs = {}
     if running:
+        cmd = "; ".join(f"echo ==P{k}; f=$(scontrol show job {shlex.quote(i)} 2>/dev/null | sed -n 's/.*StdOut=\\([^ ]*\\).*/\\1/p' | head -1); "
+                        f'[ -n "$f" ] && tail -n 200 "$f" 2>/dev/null'
+                        for k, i in enumerate(running))
         try:
-            for l in run("squeue -u $USER -h -t R -o '%i|%b'", cfg).splitlines():
-                i, _, b = l.partition("|")
-                ngpu[i] = sum(gpus(b).values())
+            sec = sections(run(cmd, cfg, timeout=120))
+            logs = {i: "\n".join(sec.get(f"P{k}", [])) for k, i in enumerate(running)}
         except ClusterError:
             pass
-    act = gpu_activity(cfg, [i for i in running if ngpu.get(i)])
+    act = gpu_activity(cfg, [j["raw"] for j in jobs if j["state"] == "RUNNING" and j["gpus"]])
+    rows = []
     for j in jobs:
         prog = loss = val = "-"
-        a, n = act.get(j["id"]), ngpu.get(j["id"])
+        a, n = act.get(j.get("raw", j["id"])), j["gpus"]
         use = f"{a['now'] / n:.0f}%" if a and n else "-"
-        if j["state"] == "RUNNING":
-            path = job_stdout(j["id"], cfg)
-            if path:
-                try:
-                    prog, loss, val = parse_progress(run(f"tail -n 200 {shlex.quote(path)}", cfg))
-                except ClusterError:
-                    pass
+        if logs.get(j["id"]):
+            prog, loss, val = parse_progress(logs[j["id"]])
         rows.append((j["name"], j["id"], prog, loss, j["state"], use, val))
-    out = table(["Name", "Job", "Epoch/Iter", "Loss", "Status", "GPU use now", "Latest validation"], rows)
+    out = table(["Name", "Job", "Epoch/Iter", "Loss", "Status", "GPU use now", "Latest validation"], rows) if rows else "(no jobs)"
     if any(a["max"] == 0 for a in act.values()):
         out += "\nA running job has not used its GPU yet: see slurm_doctor (sites may cancel idle GPU jobs)."
-    return out
-
+    return out + "\n" + watch_verdict(jobs, now, cfg)
 
 S = lambda **p: {"type": "object", "properties": p}
 TOOLS = {
@@ -2221,6 +2279,13 @@ TOOLS = {
                      triage_model={"type": "string", "enum": list(AGENT_MODELS), "description": "model for the "
                                    "slurm-triage agent (default haiku)"},
                      raw_sbatch={"type": "string", "enum": ["redirect", "allow"], "description": "redirect (default): the safety hook sends raw sbatch in the shell to slurm-launch; allow: let it through"},
+                     watch_auto_stop={"type": "boolean", "description": "repeated progress updates stop when all "
+                                      "jobs have finished and pause while only pending jobs are left (default true); "
+                                      "false keeps them running until you stop them"},
+                     watch_recheck_minutes={"type": "number", "description": "while only pending jobs are left and Slurm "
+                                            "gives no start prediction, check again after this many minutes (default 60)"},
+                     watch_max_pause_hours={"type": "number", "description": "longest pause between checks while jobs "
+                                            "are pending, even if the predicted start is later (default 6)"},
                      gpu_idle_hours={"type": "number", "description": "your site's limit for idle GPU jobs, if any "
                                      "(e.g. 3); slurm_doctor shows the time left"},
                      launch_partitions={"type": "array", "items": {"type": "string"},
@@ -2234,7 +2299,9 @@ TOOLS = {
                    S(job_id={"type": "string"}, path={"type": "string"},
                      lines={"type": "integer", "default": 40})),
     "slurm_progress": (t_progress, "One row per job: epoch/iteration, loss, status and latest validation, "
-                       "parsed from each running job's log.", S(project={"type": "string"})),
+                       "parsed from each running job's log. Ends with a WATCH line for repeated updates: continue, "
+                       "pause <minutes> (only pending jobs left; check again around the predicted start) or stop "
+                       "(nothing left).", S(project={"type": "string"})),
     "slurm_git_push": (t_git_push, "Commit and push launch files (batch scripts, shell scripts, .gitignore) in a local "
                        "repository, so the cluster can pull them. Refuses any other file: training code, configs and data "
                        "are not changed by launches.",

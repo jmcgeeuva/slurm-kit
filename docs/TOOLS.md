@@ -14,7 +14,7 @@ The `slurm` MCP server (`mcp/slurm-mcp`) exposes these tools. You rarely call th
 | Tool | Arguments | What it does |
 |---|---|---|
 | `slurm_queue` | `project` | Your running and pending jobs, with project, partition, nice value and node or pending reason. |
-| `slurm_progress` | `project` | One row per job: epoch/iteration, loss, status, current GPU use per GPU (`sstat`) and latest validation, parsed from each running job's log (plain text, JSON lines, Hugging Face Trainer dicts, timm). |
+| `slurm_progress` | `project` | One row per job: epoch/iteration, loss, status, current GPU use per GPU (`sstat`) and latest validation, parsed from each running job's log (plain text, JSON lines, Hugging Face Trainer dicts, timm). Three cluster calls however many jobs run. Ends with a `WATCH:` line for repeated updates: `continue`, `pause <minutes>` (only queued jobs left; check again around the predicted start) or `stop` (nothing left). |
 | `slurm_tail` | `job_id` or `path`, `lines` | Last lines of a job's log, or of any log file. |
 | `slurm_history` | `days` (default 2) | Your finished jobs with state, exit code, elapsed time and end time. |
 | `slurm_doctor` | `days`, `max_failed` | Jobs that will never start or are capped, jobs that ended badly with the likely cause from the log, job names queued twice, and running GPU jobs (20+ min) that never touched their GPU, are idle now or under 15% per GPU, with the time left before the site's idle limit when `gpu_idle_hours` is set. |
