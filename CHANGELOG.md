@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.12.0] - 2026-12-22
+### Added
+- Node out-of-memory failures: a job that dies early with "Cannot allocate memory" while using far less than its request is diagnosed by `slurm_doctor` as the node running out (other jobs, or memory reserved by data-loader workers), not the request being too small. `slurm_plan` then raises that job's (or array task's) `--mem` to 1.4× the request that failed, and `slurm-watch` relaunches those tasks once (`relaunch_on_node_oom`, default true). Found on a real sweep: two tasks at 23G failed in 36 s on a packed node while using 2–4G.
+- The launcher reads the batch script's comments for stated memory minimums, which measurements can't see.
+### Fixed
+- `by_task` tables show the measured peak, not the request divided by the margin.
+- `slurm_doctor` finds a node-memory error anywhere in the log, not only in the last 80 lines.
+
 ## [0.11.0] - 2026-12-22
 ### Added
 - Repeated progress updates turn themselves off. `slurm_progress` ends with a `WATCH:` line, and `slurm-watch` acts on it:

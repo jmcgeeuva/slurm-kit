@@ -29,4 +29,6 @@ Every `slurm_progress` answer ends with a `WATCH:` line. On a scheduled check, a
   - still only pending jobs: schedule the next one-time check from the new `WATCH: pause`;
   - nothing left: stop as above.
 
+When a check (or `slurm_doctor`) shows tasks that died early because **the node ran out of memory while the job used far less than it asked for**, and `relaunch_on_node_oom` is on (default), relaunch just those tasks once through `slurm-launch` (the same submission, `array` set to the failed tasks). `slurm_plan` already raises their `--mem` to 1.4× the request that failed. Tell the user in one line. Never relaunch the same task twice for this; any other failure goes to `slurm-doctor` and the user.
+
 Users who want updates to keep running regardless can set `slurm_config watch_auto_stop: false`. The line then always reads `continue`. `watch_recheck_minutes` (default 60) sets the pause when Slurm has no start prediction, and `watch_max_pause_hours` (default 6) caps any pause, since jobs often start before the prediction.

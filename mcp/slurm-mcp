@@ -26,7 +26,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "0.11.0"
+VERSION = "0.12.0"
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 HIGH, LOW = 0, 500000
 JOBID = re.compile(r"^\d+(?:_\d+)?$")
@@ -343,10 +343,11 @@ AGENT_MODELS = ("haiku", "sonnet", "opus", "inherit")  # model for the plugin's 
 def t_config(args, cfg):
     keys = ("host", "account", "out_root", "workdir", "gpu_scout", "env_setup", "envs", "scout_min_pending", "gpu_mem",
             "launch_partitions", "gpu_idle_hours", "launcher_model", "triage_model", "raw_sbatch",
-            "watch_auto_stop", "watch_recheck_minutes", "watch_max_pause_hours")
+            "watch_auto_stop", "watch_recheck_minutes", "watch_max_pause_hours", "relaunch_on_node_oom")
     changes = {k: v for k, v in args.items() if k in keys and v not in (None, "")}
-    if "watch_auto_stop" in changes and not isinstance(changes["watch_auto_stop"], bool):
-        changes["watch_auto_stop"] = str(changes["watch_auto_stop"]).lower() in ("true", "1", "yes", "on")
+    for k in ("watch_auto_stop", "relaunch_on_node_oom"):
+        if k in changes and not isinstance(changes[k], bool):
+            changes[k] = str(changes[k]).lower() in ("true", "1", "yes", "on")
     if changes.get("gpu_scout") not in (None, "off", "on", "auto"):
         raise ClusterError("gpu_scout must be off, on or auto")
     if changes.get("raw_sbatch") not in (None, "redirect", "allow"):
@@ -824,7 +825,7 @@ def submit_variant(line, script=None, script_args=None, export=None):
 
 def read_usage(cfg, ids=None, days=7):
     """Per-job usage from sacct: requested vs peak memory, CPU time, GPUs, GPU memory/utilization."""
-    fields = "JobID,JobName,State,Elapsed,Timelimit,AllocCPUS,TotalCPU,ReqMem,MaxRSS,AllocTRES,TRESUsageInMax,Partition,SubmitLine"
+    fields = "JobID,JobName,State,Elapsed,Timelimit,AllocCPUS,TotalCPU,ReqMem,MaxRSS,AllocTRES,TRESUsageInMax,Partition,StdOut,SubmitLine"
     out = (run(f"sacct -u $USER -j {','.join(ids)} -n -P --format={fields}", cfg, timeout=120) if ids
            else sacct_days(fields, days, cfg))
     jobs = {}
@@ -835,7 +836,8 @@ def read_usage(cfg, ids=None, days=7):
             continue
         jid, name, state, elapsed, limit, cpus, totcpu, reqmem, maxrss, alloc, usage = f[:11]
         partition = f[11] if len(f) > 11 else ""
-        submit = "|".join(f[12:]) if len(f) > 12 else ""
+        stdout = f[12] if len(f) > 12 else ""
+        submit = "|".join(f[13:]) if len(f) > 13 else ""
         base, step = (jid.split(".", 1) + [""])[:2]
         j = jobs.setdefault(base, {"id": base, "rss": 0.0, "gpumem": 0.0, "gpuutil": None})
         if not step:
@@ -843,7 +845,7 @@ def read_usage(cfg, ids=None, days=7):
                      cpus=int(cpus or 0), cpu_used=to_sec(totcpu) or 0,
                      req_mem=to_gb(tres(alloc, "mem") or reqmem.rstrip("n").rstrip("c")),
                      gpus=int(tres(alloc, "gres/gpu") or 0),
-                     partition=partition.split(",")[0], variant=submit_variant(submit),
+                     partition=partition.split(",")[0], variant=submit_variant(submit), stdout=stdout,
                      task=base.split("_", 1)[1] if "_" in base and base.split("_", 1)[1].isdigit() else None,
                      gtype=(re.search(r"gres/gpu:([\w.-]+)=", alloc or "") or [None, None])[1])
         rss = to_gb(maxrss) or to_gb(tres(usage, "mem") or "")
@@ -1258,6 +1260,7 @@ def measured_need(jobs, name, ids, headroom):
     need = {"runs": len(runs), "gpus": ngpu, "source": f"{len(runs)} run(s) of {runs[0]['name']}" if not ids
             else "smoke test " + ", ".join(sorted(j["id"] for j in runs))}
     if peak:
+        need["peak"] = peak
         hr = mem_margin([j["rss"] for j in runs if j["rss"]], headroom)
         need["mem"] = max(peak * (1 + hr), peak + 2)
         need["margin"] = hr
@@ -1278,7 +1281,32 @@ def measured_need(jobs, name, ids, headroom):
     return need
 
 
-def task_groups(jobs, headroom, max_groups=3):
+def alloc_fail_floors(jobs, cfg):
+    """Memory floors from runs that died early because the node ran out of memory while the job used far less than
+    its request: {array task or None: GB}. The next request is 1.4× the one that failed."""
+    sus = [j for j in jobs.values() if j.get("state") == "FAILED" and (j.get("elapsed") or 0) < 900
+           and j.get("req_mem") and (j.get("rss") or 0) < 0.5 * j["req_mem"] and j.get("stdout")]
+    if not sus:
+        return {}
+    cmds = []
+    for k, j in enumerate(sus[-12:]):
+        base, _, task = j["id"].partition("_")
+        path = (j["stdout"].replace("%j", j["id"]).replace("%A", base).replace("%a", task)
+                .replace("%x", j.get("name", "")).replace("%u", "$USER").replace("%%", "%"))
+        cmds.append(f'echo ==F{k}; grep -m1 -iE "{ALLOC_FAIL}" "{path}" 2>/dev/null')
+    try:
+        sec = sections(run("; ".join(cmds), cfg, timeout=60))
+    except ClusterError:
+        return {}
+    floors = {}
+    for k, j in enumerate(sus[-12:]):
+        if sec.get(f"F{k}"):
+            key = int(j["task"]) if j.get("task") is not None else None
+            floors[key] = max(floors.get(key, 0), j["req_mem"] * 1.4)
+    return floors
+
+
+def task_groups(jobs, headroom, max_groups=3, floors=None):
     """Array tasks sized from their own past runs, merged into at most max_groups requests
     (contiguous in memory need, choosing the split that requests the least memory over time)."""
     by = defaultdict(list)
@@ -1290,6 +1318,8 @@ def task_groups(jobs, headroom, max_groups=3):
     per = []
     for t, js in by.items():
         nd = measured_need({j["id"]: j for j in js}, None, [], headroom) or {}
+        if nd.get("mem") and floors and floors.get(t):
+            nd["mem"] = max(nd["mem"], floors[t])
         if nd.get("mem"):
             per.append((nd["mem"], t, nd, statistics.median(j["elapsed"] for j in js)))
     if len(per) < 2:
@@ -1307,14 +1337,17 @@ def task_groups(jobs, headroom, max_groups=3):
             for cut in range(start + 1, n - left + 2):
                 for rest in splits(cut, left - 1):
                     yield [(start, cut)] + rest
-        top = min(((sum(cost(a, b) for a, b in parts), parts) for parts in splits(0, k)), key=lambda x: x[0])
-        if top[0] < best[0] * 0.95:  # each extra group must save at least 5% more
+        if k > n:
+            break
+        top = min(((sum(cost(a, b) for a, b in parts), parts) for parts in splits(0, k)),
+                  key=lambda x: x[0], default=None)
+        if top and top[0] < best[0] * 0.95:  # each extra group must save at least 5% more
             best = top
     groups = []
     for a, b in best[1]:
         chunk = per[a:b]
         groups.append({"tasks": sorted(x[1] for x in chunk), "runs": sum(x[2]["runs"] for x in chunk),
-                       "peak": max(x[0] for x in chunk) / (1 + headroom), "mem": max(x[0] for x in chunk),
+                       "peak": max(x[2].get("peak", 0) for x in chunk), "mem": max(x[0] for x in chunk),
                        "cpus": max(x[2].get("cpus") or 1 for x in chunk),
                        "gpu_mem": max((x[2].get("gpu_mem") or 0) for x in chunk) or None,
                        "time": max((x[2].get("time") or 0) for x in chunk) or None})
@@ -1338,13 +1371,18 @@ def t_plan(args, cfg):
     ids = [str(i) for i in args.get("job_ids", []) if JOBID.match(str(i))]
     name = args.get("name")
     need = {}
-    jobs, variant = {}, None
+    jobs, variant, floors = {}, None, {}
     if ids or name:
         jobs = read_usage(cfg, ids, int(args.get("days", 90)))
         if args.get("script") and (args.get("script_args") or args.get("export") or args.get("by_task")):
             variant = submit_variant(None, args["script"], args.get("script_args"), args.get("export"))
             jobs = {k: j for k, j in jobs.items() if j.get("variant") == variant and (not name or j.get("name") == name)}
         need = measured_need(jobs, name, ids, headroom) or {}
+        floors = alloc_fail_floors(jobs, cfg) if need else {}
+        if floors and need.get("mem"):
+            need["mem"] = max(need["mem"], max(floors.values()))
+            need["alloc_note"] = (f"{len(floors)} run(s) died early because the node ran out of memory while using far "
+                                  "less than requested; --mem is raised to 1.4× the request that failed")
     src = need.get("source", "no measured runs")
     given = {k: args[k] for k in ("gpus", "gpu_mem", "cpus_per_task", "mem", "time") if args.get(k) not in (None, "")}
     n = int(given.get("gpus") or need.get("gpus") or 1)
@@ -1363,14 +1401,14 @@ def t_plan(args, cfg):
                   (src + f", peak × {1 + need.get('margin', headroom):.1f}" if mem else "-")),
                  ("--time", fmt_time(tsec) if tsec else "script/default", "given" if "time" in given else
                   (src + ", longest × 1.5" if tsec else "-"))])]
-    for k in ("time_note", "util_note"):
+    for k in ("time_note", "util_note", "alloc_note"):
         if need.get(k):
             lines.append(f"Note: {need[k]}.")
     if variant and not need:
         lines.append("No past runs with this script, these arguments and these environment variables.")
     task_plan = None
     if args.get("by_task"):
-        tg = task_plan = task_groups(jobs, headroom) if jobs else None
+        tg = task_plan = task_groups(jobs, headroom, floors=floors) if jobs else None
         if not tg:
             lines.append("Per-task sizing: needs past runs of at least two array tasks of this same script, arguments "
                          "and environment variables; sizing the whole array as one.")
@@ -1928,9 +1966,13 @@ REASONS = {
     "Dependency": ("waiting", "Normal: waiting for the job it depends on."),
     "BeginTime": ("waiting", "Has a future --begin time."),
 }
+ALLOC_FAIL = r"can't allocate memory|Cannot allocate memory|std::bad_alloc|MemoryError"
 LOG_ERRORS = [
     (r"CUDA out of memory|OutOfMemoryError", "GPU out of memory: smaller batch, gradient accumulation or a bigger GPU."),
     (r"no kernel image is available|not compatible with the current PyTorch", "The environment's PyTorch doesn't support this GPU: run it in an environment built for this GPU (slurm-gpu-envs skill)."),
+    (ALLOC_FAIL, "The node ran out of memory while the job used far less than it asked for (other jobs on the node, "
+                 "or memory reserved but not used, e.g. by data-loader workers): relaunch with --mem × 1.4. slurm_plan "
+                 "raises the request for this job from now on."),
     (r"oom[-_ ]kill|Killed\s*$", "Host memory: raise --mem."),
     (r"ModuleNotFoundError|ImportError", "Missing package in the environment the job activated."),
     (r"Disk quota exceeded", "Out of quota: write to scratch, clean old outputs."),
@@ -2042,8 +2084,11 @@ def t_doctor(args, cfg):
         ended.append([jid, name, state, code, elapsed, path])
     ended = ended[-int(args.get("max_failed", 8)):]
     if ended:
-        cmds = "; ".join(f'echo ==L{i}; tail -n 80 "{e[5]}" 2>/dev/null | grep -iE '
-                         f'"out of memory|no kernel image|not compatible|oom|killed|ModuleNotFound|ImportError|quota|NCCL|watchdog|socket|Address already|TIME LIMIT|Traceback|Error" | tail -n 3'
+        # the last matching lines of the log tail, plus a node-memory failure anywhere in the log (it can sit above a
+        # long traceback)
+        cmds = "; ".join(f'echo ==L{i}; {{ tail -n 80 "{e[5]}" 2>/dev/null | grep -iE '
+                         f'"out of memory|no kernel image|not compatible|oom|killed|ModuleNotFound|ImportError|quota|NCCL|watchdog|socket|Address already|TIME LIMIT|Traceback|Error" | grep -v error_file | tail -n 3; '
+                         f'grep -m1 -iE "{ALLOC_FAIL}" "{e[5]}" 2>/dev/null; }}'
                          for i, e in enumerate(ended))
         logs = sections(run(cmds, cfg, timeout=90))
     rows_end = []
@@ -2282,6 +2327,8 @@ TOOLS = {
                      watch_auto_stop={"type": "boolean", "description": "repeated progress updates stop when all "
                                       "jobs have finished and pause while only pending jobs are left (default true); "
                                       "false keeps them running until you stop them"},
+                     relaunch_on_node_oom={"type": "boolean", "description": "relaunch tasks once, with 1.4× the "
+                                           "memory, when they die because the node ran out of memory (default true)"},
                      watch_recheck_minutes={"type": "number", "description": "while only pending jobs are left and Slurm "
                                             "gives no start prediction, check again after this many minutes (default 60)"},
                      watch_max_pause_hours={"type": "number", "description": "longest pause between checks while jobs "
