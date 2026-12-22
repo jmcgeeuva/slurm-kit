@@ -26,7 +26,7 @@ With no file at all, the server runs the built-in **demo cluster**. Files the to
 | `gpu_idle_hours` | none | Your site's limit for GPU jobs that leave their GPU idle, if it has one. `slurm_doctor` then shows the time left before a job would hit it. | `3` |
 | `launch_partitions` | `[]` | Partitions `slurm_plan` may use besides the ones you used in the last 30 days. Open partitions you have never used are left out on purpose, because some are reserved by policy rather than by Slurm settings. | `["gpu-h100"]` |
 | `scout_min_pending` | `2` | With `gpu_scout: "auto"`, how many of your jobs must be waiting before the scout is suggested. | `3` |
-| `env_setup` | `""` | Shell line that makes `conda activate` work inside a batch job on your site. Used by the environment probe. | `"module load miniforge && source activate base"` |
+| `env_setup` | `""` | Shell line that makes `conda activate` work inside a batch job on your site. Used by the environment probe, and run before every `sbatch` so jobs that inherit the submitting shell (`--export=ALL`) can find conda even over a non-interactive SSH connection. | `"module load miniforge && source activate base"` |
 | `gpu_mem` | `{}` | GB of memory per GPU for gres type names the built-in table doesn't know (it covers common NVIDIA and AMD datacenter and workstation GPUs, and reads names like `1g.24gb`). Used by `slurm_efficiency` to pick a GPU type. | `{"l40s_custom": 48}` |
 | `envs` | `[]` | Conda environments the probe tests on each GPU type. | `["torch25", "torch211-cu128"]` |
 

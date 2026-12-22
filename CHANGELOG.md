@@ -4,6 +4,7 @@
 ### Added
 - `slurm_submit` takes `array` (`--array`), `export` (environment variables) and `keep_script_output`. Found on a real launch: a job array that set its sweep through an environment variable could not be submitted through the tool.
 ### Fixed
+- `slurm_submit` runs `env_setup` before `sbatch`. Over a non-interactive SSH connection the shell lacks the module/conda setup of an interactive login, and jobs that `source activate` an environment failed within seconds (found on a real launch).
 - `slurm_availability` no longer shows "No reservations in the system" as a reservation row.
 
 ## [0.7.0] - 2026-12-21

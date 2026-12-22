@@ -454,6 +454,10 @@ def t_submit(args, cfg):
             raise ClusterError(f"a job named {name} is already queued or running ({', '.join(dup)}). "
                                "Pass allow_duplicate: true if a second copy is intended.")
     pre = [cd_cmd(rdir)]
+    if cfg.get("env_setup"):
+        # sbatch exports the submitting shell (--export=ALL); a non-interactive ssh shell often lacks the
+        # module/conda setup an interactive login has, and scripts that `source activate` then fail at once
+        pre.append(f"{{ {cfg['env_setup']} ; }} >/dev/null 2>&1")
     if args.get("git_pull", True):
         pre.append("{ ! git rev-parse --git-dir >/dev/null 2>&1 || git pull --ff-only; }")
     sb = ["sbatch", "--parsable"]
