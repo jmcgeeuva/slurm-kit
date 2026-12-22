@@ -6,7 +6,7 @@ The `slurm` MCP server (`mcp/slurm-mcp`) exposes these tools. You rarely call th
 
 | Tool | Arguments | What it does |
 |---|---|---|
-| `slurm_config` | `host`, `account`, `out_root`, `workdir`, `gpu_scout`, `scout_min_pending`, `env_setup`, `envs`, `gpu_mem`, `launch_partitions`, `gpu_idle_hours` | Shows the config, or saves the given settings. See [CONFIG.md](CONFIG.md). |
+| `slurm_config` | `host`, `account`, `out_root`, `workdir`, `gpu_scout`, `scout_min_pending`, `env_setup`, `envs`, `gpu_mem`, `launch_partitions`, `gpu_idle_hours`, `launcher_model`, `triage_model` | Shows the config, or saves the given settings. See [CONFIG.md](CONFIG.md). |
 | `slurm_check` | | Checks the cluster is reachable and Slurm is on `PATH`; prints user, host and Slurm version. |
 
 ## Watching jobs

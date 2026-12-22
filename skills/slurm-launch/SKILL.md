@@ -9,6 +9,21 @@ compatibility: Needs the slurm MCP server from this plugin (slurm_plan, slurm_sc
 
 The user should never have to pick a GPU. Pick resources from measurements, and let the job land on any GPU large enough, wherever it can start first. Every number you request should trace back to a measurement or a stated estimate.
 
+## 0. Hand the launch to the background launcher (main agent)
+
+Launching fills the context with plan tables, log tails and retries that the rest of the project doesn't need. If you can spawn subagents and you are not the `slurm-launcher` agent yourself:
+
+1. Read `launcher_model` with `slurm_config` (no arguments); default `haiku`.
+2. Spawn the `slurm-kit:slurm-launcher` agent in the background, with `model` set to that value (leave `model` out when it is `inherit`). Brief it with: what to launch and the user's exact words, the project folder and `remote_dir`, anything the user fixed (GPU count, budget as `max_su_per_hour`, deadline), and whether the code changed since the last run.
+3. Carry on with other work. When it returns:
+   - `LAUNCHED`: pass its summary to the user as is.
+   - `NEEDS_DECISION`: ask the user its question, then resume the same agent with their answer.
+   - `CODE_ERROR`: you fix the training code (the launcher never edits it), commit and push, then resume the agent to smoke-test again.
+   - `FAILED`: report it, and offer `slurm-doctor`.
+4. Details live in `.slurm-kit/launches.md` in the project; read that file instead of asking the launcher again.
+
+If the user finds the launcher making mistakes, they can switch its model: `slurm_config launcher_model: sonnet` (or `opus`, `haiku`, `inherit`). Without subagent support, do steps 1–6 yourself.
+
 ## 1. Find or write the batch script
 
 - Look for an existing script for this run (`#SBATCH --job-name`/`-J` matching what the user named, or the project's `scripts/`). If one exists, use it; `slurm_submit` overrides its `#SBATCH` resource lines from the command line, so don't edit them unless the user asks.

@@ -49,6 +49,7 @@ Developing on a cluster means a lot of small chores between real work: checking 
 
 | | What it does |
 |---|---|
+| **Background agents** | `slurm-launcher` runs a whole launch and `slurm-triage` a whole diagnosis in the background, so your main session gets a summary of a dozen lines instead of plan tables and log tails. Their model is a setting (`launcher_model`, `triage_model`; default `haiku`). The launcher never edits your training code. |
 | **`slurm` MCP server** | 17 tools: config, connection check, queue, history, log tail, training progress (with live GPU use), launch planning (with SU cost and GPU slices), multi-GPU scaling check, SU usage totals, submit, cancel by id, priority (nice), efficiency and right-sizing, your queue-wait history, triage (doctor), per-GPU environment probe and a GPU scout. [Tool reference](docs/TOOLS.md). |
 | **`slurm-launch`** | "Launch X": writes the batch script if needed, smoke-tests it (which also measures it), sizes the run and submits it to every GPU type large enough. |
 | **`slurm-workflow`** | The safe way to work on a cluster: git-synced code, outputs on scratch, no compute on the login node, cancel by job id only. |

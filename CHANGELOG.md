@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.7.0] - 2026-12-21
+### Added
+- Background agents: `slurm-launcher` runs a whole launch (script, smoke test, scaling check, plan, submit) and returns a summary of at most 12 lines plus a record in `.slurm-kit/launches.md`; `slurm-triage` reads doctor output and logs and returns findings. The main agent's context gets only the summaries. The launcher never edits training code: it returns `CODE_ERROR` for the main agent to fix, and `NEEDS_DECISION` for questions to the user.
+- `launcher_model` and `triage_model` config (default `haiku`): switch either agent to `sonnet`, `opus` or `inherit` with `slurm_config`.
+
 ## [0.6.0] - 2026-12-21
 ### Added
 - `slurm_scaling`: compares short test runs at different GPU counts (throughput from the log, speedup, efficiency, GPU use) and recommends the largest count still scaling at ≥80%; optional time limit from `total_steps`/`total_samples`. `slurm-launch` runs it before giving a run more than one GPU.

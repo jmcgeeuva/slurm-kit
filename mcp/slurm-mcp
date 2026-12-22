@@ -25,7 +25,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 HIGH, LOW = 0, 500000
 JOBID = re.compile(r"^\d+(?:_\d+)?$")
@@ -46,7 +46,7 @@ def config_path():
 def load_config():
     p = config_path()
     cfg = {"host": "demo", "account": "", "out_root": "/scratch/$USER/out", "workdir": "~/workdir",
-           "gpu_scout": "on", "env_setup": "", "envs": []}
+           "gpu_scout": "on", "env_setup": "", "envs": [], "launcher_model": "haiku", "triage_model": "haiku"}
     if p.is_file():
         cfg.update(json.loads(p.read_text()))
     return cfg
@@ -324,12 +324,18 @@ def matches(job, word):
 
 # ---------------------------------------------------------------- tools
 
+AGENT_MODELS = ("haiku", "sonnet", "opus", "inherit")  # model for the plugin's background agents
+
+
 def t_config(args, cfg):
     keys = ("host", "account", "out_root", "workdir", "gpu_scout", "env_setup", "envs", "scout_min_pending", "gpu_mem",
-            "launch_partitions", "gpu_idle_hours")
+            "launch_partitions", "gpu_idle_hours", "launcher_model", "triage_model")
     changes = {k: v for k, v in args.items() if k in keys and v not in (None, "")}
     if changes.get("gpu_scout") not in (None, "off", "on", "auto"):
         raise ClusterError("gpu_scout must be off, on or auto")
+    for k in ("launcher_model", "triage_model"):
+        if changes.get(k) not in (None,) + AGENT_MODELS:
+            raise ClusterError(f"{k} must be one of: {', '.join(AGENT_MODELS)}")
     p = config_path()
     if changes:
         cfg.update(changes)
@@ -1974,7 +1980,11 @@ TOOLS = {
                        gpu_scout={"type": "string", "enum": ["off", "on", "auto"]}, env_setup={"type": "string"},
                        envs={"type": "array", "items": {"type": "string"}}, scout_min_pending={"type": "integer"},
                        gpu_mem={"type": "object", "description": "GB per GPU by gres type, for types the built-in table lacks"},
-                       gpu_idle_hours={"type": "number", "description": "your site's limit for idle GPU jobs, if any "
+                       launcher_model={"type": "string", "enum": list(AGENT_MODELS), "description": "model for the "
+                                     "slurm-launcher agent (default haiku); inherit = same as the main session"},
+                     triage_model={"type": "string", "enum": list(AGENT_MODELS), "description": "model for the "
+                                   "slurm-triage agent (default haiku)"},
+                     gpu_idle_hours={"type": "number", "description": "your site's limit for idle GPU jobs, if any "
                                      "(e.g. 3); slurm_doctor shows the time left"},
                      launch_partitions={"type": "array", "items": {"type": "string"},
                                           "description": "partitions slurm_plan may use besides those you used in the last 30 days"})),

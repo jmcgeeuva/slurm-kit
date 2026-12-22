@@ -7,6 +7,7 @@ compatibility: Needs the slurm MCP server from this plugin.
 
 # Slurm doctor
 
+0. **Main agent:** when the check will need logs read or more than a quick look, spawn the `slurm-kit:slurm-triage` agent in the background with `model` = `triage_model` from `slurm_config` (default `haiku`; leave `model` out for `inherit`), and pass the user its findings. It changes nothing; you propose any cancel or resubmit to the user. Users can switch its model with `slurm_config triage_model: sonnet`. Without subagent support, or as the triage agent yourself, start at step 1.
 1. Call `slurm_doctor` (`days` widens the window for finished jobs).
 2. Report three groups, only those that have rows:
    - **Will never start.** For each, the one-line fix the tool gives. Cancelling goes through `slurm_cancel` with explicit ids, after the user agrees; resubmitting goes through `slurm_submit`.
