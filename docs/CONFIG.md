@@ -24,6 +24,7 @@ With no file at all, the server runs the built-in **demo cluster**. Files the to
 | `launcher_model` | `"haiku"` | Model for the background `slurm-launcher` agent that runs launches (smoke test, plan, submit) and returns a short summary. Switch to `sonnet` or `opus` if it makes mistakes; `inherit` uses the main session's model. | `"sonnet"` |
 | `triage_model` | `"haiku"` | Model for the background `slurm-triage` agent behind `slurm-doctor`. | `"sonnet"` |
 | `raw_sbatch` | `"redirect"` | The safety hook turns away `sbatch` typed in the shell (except `--test-only`) and points the agent to `slurm-launch` / `slurm_submit`, so launches go through sizing, logs and duplicate checks. Set `"allow"` to let raw `sbatch` through. | `"allow"` |
+| `raw_scancel` | `redirect` | `redirect`: the safety hook sends raw `scancel` to `slurm_cancel`, which refuses jobs slurm-kit launched unless the user asked for the cancel. `allow`: let raw `scancel <id>` through (mass cancels stay blocked). | `allow` |
 | `watch_auto_stop` | `true` | Repeated progress updates stop when every job has finished, and pause while only queued jobs remain, checking again around Slurm's predicted start. Set `false` to keep them running until you stop them. | `false` |
 | `watch_recheck_minutes` | `60` | While only queued jobs remain and Slurm has no start prediction, check again after this many minutes. | `30` |
 | `watch_max_pause_hours` | `6` | Longest pause between checks while jobs are queued, even when the predicted start is later (jobs often start earlier). | `3` |

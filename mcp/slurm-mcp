@@ -26,7 +26,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "0.13.1"
+VERSION = "0.13.2"
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 HIGH, LOW = 0, 500000
 JOBID = re.compile(r"^\d+(?:_\d+)?$")
@@ -342,7 +342,7 @@ AGENT_MODELS = ("haiku", "sonnet", "opus", "inherit")  # model for the plugin's 
 
 def t_config(args, cfg):
     keys = ("host", "account", "out_root", "workdir", "gpu_scout", "env_setup", "envs", "scout_min_pending", "gpu_mem",
-            "launch_partitions", "gpu_idle_hours", "launcher_model", "triage_model", "raw_sbatch",
+            "launch_partitions", "gpu_idle_hours", "launcher_model", "triage_model", "raw_sbatch", "raw_scancel",
             "watch_auto_stop", "watch_recheck_minutes", "watch_max_pause_hours", "relaunch_on_node_oom", "safe_mode")
     changes = {k: v for k, v in args.items() if k in keys and v not in (None, "")}
     for k in ("watch_auto_stop", "relaunch_on_node_oom", "safe_mode"):
@@ -350,8 +350,9 @@ def t_config(args, cfg):
             changes[k] = str(changes[k]).lower() in ("true", "1", "yes", "on")
     if changes.get("gpu_scout") not in (None, "off", "on", "auto"):
         raise ClusterError("gpu_scout must be off, on or auto")
-    if changes.get("raw_sbatch") not in (None, "redirect", "allow"):
-        raise ClusterError("raw_sbatch must be redirect or allow")
+    for k in ("raw_sbatch", "raw_scancel"):
+        if changes.get(k) not in (None, "redirect", "allow"):
+            raise ClusterError(f"{k} must be redirect or allow")
     for k in ("launcher_model", "triage_model"):
         if changes.get(k) not in (None,) + AGENT_MODELS:
             raise ClusterError(f"{k} must be one of: {', '.join(AGENT_MODELS)}")
@@ -500,6 +501,7 @@ def t_submit(args, cfg):
     sb = ["sbatch", "--parsable"]
     if cfg.get("account"):
         sb.append(f"--account={shlex.quote(cfg['account'])}")
+    sb.append(f"--comment={KIT_TAG}")  # marks jobs slurm-kit submitted; slurm_cancel guards them
     for key, flag in (("partition", "--partition"), ("gres", "--gres"), ("time", "--time"),
                       ("constraint", "--constraint"), ("job_name", "--job-name"), ("mem", "--mem"),
                       ("cpus_per_task", "--cpus-per-task")):
@@ -2262,12 +2264,30 @@ def base_id(jid):
     return jid.split("_")[0].split(".")[0]
 
 
+KIT_TAG = "slurm-kit"
+
+
 def t_cancel(args, cfg):
     ids = [str(i) for i in args.get("job_ids", [])]
     if not ids or not all(JOBID.match(i) for i in ids):
         raise ClusterError("job_ids must be a non-empty list of explicit job ids; mass cancel is not offered")
+    why = str(args.get("user_request") or "").strip()
+    # jobs slurm-kit submitted were sized from measurements; a second guess must not cancel them. Only the user can,
+    # except jobs that can never start (a failed dependency), which are safe to clear.
+    try:
+        q = run(f"squeue -h -j {','.join(ids)} -o '%i|%k|%r'", cfg)
+    except ClusterError:
+        q = ""
+    guarded = sorted({l.split("|")[0] for l in q.splitlines()
+                      if l.count("|") >= 2 and l.split("|")[1].strip() == KIT_TAG and "DependencyNeverSatisfied" not in l})
+    if guarded and len(why) < 8:
+        raise ClusterError(
+            "Refused: slurm-kit submitted " + ", ".join(guarded) + ", sized from measurements. Cancel it only when the "
+            "user asked for it in this conversation: pass user_request with their words, quoted. If you think the "
+            "launch is wrong, tell the user why and let them decide; don't cancel and resubmit it yourself. Jobs "
+            "pending with DependencyNeverSatisfied can be cancelled without this.")
     run("scancel " + " ".join(ids), cfg)
-    return "Cancelled: " + ", ".join(ids)
+    return "Cancelled: " + ", ".join(ids) + (f" (user asked: {why})" if guarded else "")
 
 
 def t_priority(args, cfg):
@@ -2462,6 +2482,8 @@ TOOLS = {
                                      "slurm-launcher agent (default haiku); inherit = same as the main session"},
                      triage_model={"type": "string", "enum": list(AGENT_MODELS), "description": "model for the "
                                    "slurm-triage agent (default haiku)"},
+                     raw_scancel={"type": "string", "enum": ["redirect", "allow"], "description": "redirect (default): "
+                                  "the safety hook sends raw scancel to slurm_cancel, which guards jobs slurm-kit launched; allow: let it through"},
                      raw_sbatch={"type": "string", "enum": ["redirect", "allow"], "description": "redirect (default): the safety hook sends raw sbatch in the shell to slurm-launch; allow: let it through"},
                      watch_auto_stop={"type": "boolean", "description": "repeated progress updates stop when all "
                                       "jobs have finished and pause while only pending jobs are left (default true); "
@@ -2588,8 +2610,12 @@ TOOLS = {
                      "likely cause from the log, job names queued twice, and running GPU jobs that are not using "
                      "their GPUs (sites may cancel those).",
                      S(days={"type": "integer", "default": 2}, max_failed={"type": "integer", "default": 8})),
-    "slurm_cancel": (t_cancel, "Cancel specific jobs by id. Never cancels by user, name or partition.",
-                     {**S(job_ids={"type": "array", "items": {"type": "string"}}), "required": ["job_ids"]}),
+    "slurm_cancel": (t_cancel, "Cancel specific jobs by id. Never cancels by user, name or partition. Jobs that "
+                     "slurm-kit submitted are cancelled only with user_request: the user's own words asking for it.",
+                     {**S(job_ids={"type": "array", "items": {"type": "string"}},
+                          user_request={"type": "string", "description": "the user's words in this conversation asking "
+                                        "to cancel these jobs, quoted; required for jobs slurm-kit submitted"}),
+                      "required": ["job_ids"]}),
     "slurm_priority": (t_priority, "Reorder your own pending jobs with nice values: raise -> 0, lower -> 500000. "
                        "Names match part of a project or job name, or a whole job id. No arguments: show current values.",
                        S(**{"raise": {"type": "array", "items": {"type": "string"}},

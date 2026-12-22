@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.13.2] - 2026-12-22
+### Added
+- Cancel guard. `slurm_submit` tags every job it submits (`--comment=slurm-kit`). `slurm_cancel` refuses a tagged job unless `user_request` carries the user's own words asking for the cancel. Jobs pending with `DependencyNeverSatisfied` are exempt, since they can never start. The safety hook sends raw `scancel <id>` to `slurm_cancel`; `raw_scancel: allow` turns that off. This happened in a real launch: the main session cancelled the launcher's correctly sized jobs and resubmitted them oversized.
+
 ## [0.13.1] - 2026-12-22
 ### Fixed
 - `slurm_plan` leaves out GPU types where this job failed within 2 minutes and never completed. That is usually an environment that doesn't support the GPU. A real sweep lost 6 of 12 tasks on B200 nodes.

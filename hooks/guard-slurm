@@ -54,17 +54,21 @@ def scancel_problem(segment):
     if not ids and (flags & MASS or not args):
         return ("scancel without explicit job ids would cancel many jobs at once. "
                 "List the job ids to cancel (e.g. `scancel 4100123 4100124`).")
+    if ids and not raw_allowed("raw_scancel") and "--version" not in args:
+        return ("slurm-kit: cancel with the slurm_cancel tool instead of raw scancel. It refuses jobs that slurm-kit "
+                "launched unless the user asked for the cancel (pass their words as user_request). To allow raw "
+                "scancel, set raw_scancel: allow with slurm_config.")
     return None
 
 
-def raw_sbatch_allowed():
+def raw_allowed(key="raw_sbatch"):
     for p in (os.environ.get("SLURM_KIT_CONFIG"),
               os.environ.get("PLUGIN_DATA") and os.path.join(os.environ["PLUGIN_DATA"], "config.json"),
               os.environ.get("CLAUDE_PLUGIN_DATA") and os.path.join(os.environ["CLAUDE_PLUGIN_DATA"], "config.json"),
               os.path.expanduser("~/.config/slurm-kit/config.json")):
         if p and os.path.isfile(p):
             try:
-                return json.load(open(p)).get("raw_sbatch") == "allow"
+                return json.load(open(p)).get(key) == "allow"
             except (OSError, ValueError):
                 return False
     return False
@@ -81,7 +85,7 @@ def sbatch_problem(segment):
     i = names.index("sbatch")
     if i and names[0] not in WRAPPERS:
         return None
-    if "--test-only" in words[i + 1:] or "--version" in words[i + 1:] or raw_sbatch_allowed():
+    if "--test-only" in words[i + 1:] or "--version" in words[i + 1:] or raw_allowed("raw_sbatch"):
         return None
     return ("slurm-kit: launch with the slurm-launch skill (or the slurm_submit tool) instead of raw sbatch. "
             "It sizes the job from measurements, submits to every GPU type that fits, routes logs and refuses "
