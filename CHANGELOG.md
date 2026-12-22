@@ -3,6 +3,7 @@
 ## [0.8.0] - 2026-12-22
 ### Changed
 - `slurm-launch` is now a short handoff (360 words, was 1,568): the launch steps live in the `slurm-launcher` agent, so they load only in the background agent and not in your main session. It also covers relaunching a failed job.
+- The launcher no longer waits for the smoke test: it queues the smoke test and the real run together, the real run with `afterok` on the smoke test, so a broken script never reaches the full allocation and the launch returns at once. The real run is sized from the code and estimates until the smoke test's measurements exist.
 - The launcher commits with the new `slurm_git_push` tool instead of Bash (background agents can't ask for Bash permission, and git was denied in half of the benchmark runs), cancels a smoke test that hasn't started after 10 minutes instead of waiting, only reuses a script that runs the requested command, and is done only once the real run is submitted.
 ### Added
 - The safety hook turns away raw `sbatch` in the shell and points the agent to `slurm-launch` (`raw_sbatch: allow` turns this off). In the benchmark, agents given a shell with Slurm on it skipped the plugin entirely.

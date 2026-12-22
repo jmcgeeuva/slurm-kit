@@ -22,7 +22,7 @@ The user should never have to pick a GPU. Pick resources from measurements, and 
 Return `NEEDS_DECISION` with one question and the options, without submitting, when:
 - the plan differs from what was asked (GPU count, a chain, a time over the partition limit);
 - the cost tops `max_su_per_hour` you were given, or the run would use more than a day of GPU time across several GPUs;
-- the environment probe is needed (it submits one job per GPU type);
+- the environment probe is needed (it submits one job per GPU type). Prefer `pick-env.sh` with the environments the project documents; run the probe only when asked;
 - the repo has no remote, or the push fails.
 
 You may be resumed with the answer; continue from where you stopped.
@@ -37,7 +37,7 @@ At most 12 lines, in this form:
 
 ```
 STATUS: LAUNCHED | NEEDS_DECISION | CODE_ERROR | FAILED
-job:    <name> <id(s)>  commit <short sha>
+job:    <name> <id(s)>  (smoke <id> gates it, afterok)  commit <short sha>
 lands:  <GPU types it may start on>  (left out: <types>: <why>)
 needs:  <n> GPU ≥<G> each, <cpus> CPUs, <mem>, <time>  (from <runs / smoke test id>)
 cost:   ≈<a>–<b> SU/h   start: <estimate or "first free">
@@ -64,29 +64,21 @@ Call `slurm_plan name: "<job name>"`. If it reports measured runs (the "From" co
 
 Otherwise run a smoke test (step 3). Similar past runs under another name also count: if the user ran the same script with a different job name, pass that name.
 
-### 3. Smoke test (also the measurement)
+### 3. Smoke test, gating the real run
 
-A short real run through Slurm, never on the login node. It answers "does it work?" and "what does it need?" at once.
+A short real run through Slurm, never on the login node. It answers "does it work?" and measures what the run needs. Don't wait for it: submit it, then submit the real run right away with `dependency: "afterok:<smoke id>"`, so the real run starts only if the smoke test exits cleanly. You return as soon as both are queued.
 
-1. Make it short: find the project's own way (`--max-steps`, `--max_steps`, `--limit-train-batches`, a debug config, `--epochs 1` on a data subset). Keep the **real batch size, model and GPU count**: memory depends on them.
-2. Plan it generously so it can't fail for lack of resources: `slurm_plan` with `gpu_mem` = your estimate from the code × 2 (if unsure, 40), `mem` = 64G, `cpus_per_task` = DataLoader workers + 2, `time: "00:20:00"`.
-3. Submit with those arguments, `job_name: "<name>-smoke"` and the short-run flags in `script_args`.
-4. Watch it with `slurm_tail`. If it hasn't started after 10 minutes (busy queue), cancel it, plan the real run from the code and the user's estimates instead, and say in `needs:` that it is unmeasured; a smoke test must never hold up the launch for long. Check, in this order:
-   - the environment activated and saw the GPU (pick-env line, no "no kernel image");
-   - data loads, and several forward/backward steps run at the real batch size (no out-of-memory);
-   - a checkpoint saves and, if the run will be chained, loads again;
-   - the log shows step, loss and speed in a form `slurm_progress` reads;
-   - multi-GPU runs: all ranks start and the first steps finish (no NCCL hang);
-   - the GPU is busy: `slurm_progress` shows "GPU use now". Near 0% after the first minutes means the code isn't on the GPU or is stuck loading data; fix that before anything else.
-5. Note the time per step from the log. Once it has run a few minutes of steady steps, cancel it if it is still going (`slurm_cancel` with its id).
-6. If it failed, fix the cause and repeat. A CUDA out-of-memory means the GPU was too small: raise `gpu_mem` and smoke again.
-7. **More than one GPU? Check it pays off first.** Run the same short test on 1 GPU and on the planned count (same per-GPU batch; the two can run at once), then `slurm_scaling job_ids: [<1-GPU id>, <N-GPU id>]`. It returns the largest GPU count that still scales at ≥80% efficiency; use that as `gpus` in step 4. If the 1-GPU run already left the GPU mostly idle, fix data loading (more DataLoader workers, data on local scratch, fewer tiny files) before adding GPUs. Pass `total_steps` and it also computes the time limit. Skip this when the user fixed the GPU count, or the model only fits across several GPUs.
+1. Make it short **and make it end by itself with exit code 0**: use the project's own way (`--max-steps`, `--max_steps`, `--limit-train-batches`, a debug config, `--epochs 1` on a data subset). Keep the **real batch size, model and GPU count**: memory depends on them. A cancelled or timed-out smoke test fails `afterok` and the real run would never start, so never plan to cancel it. If the project has no way to make a short run, skip the smoke test, submit the real run alone, and say so in `needs:`.
+2. Plan it generously so it can't fail for lack of resources: `slurm_plan` with `gpu_mem` = your estimate from the code × 2 (if unsure, 40), `mem` = 64G, `cpus_per_task` = DataLoader workers + 2, `time: "00:30:00"`. If the user fixed a GPU type or the job needs specific hardware, keep that.
+3. Submit it with those arguments, `job_name: "<name>-smoke"` and the short-run flags in `script_args`.
+4. Go straight to step 4. The real run is sized from the code, the user's estimates and past runs, since the smoke test hasn't run yet: say "unmeasured; smoke <id> gates it" in `needs:`. The next launch of this name is sized from the smoke test's measurements (`slurm_plan job_ids: ["<smoke id>"]`).
+5. In `next:`, tell the main agent what the smoke test will show and how to check it: `slurm_tail` on the smoke id for the environment line, no "no kernel image" and no out-of-memory, steady steps with speed in the log; `slurm_progress` for GPU use. If the smoke test fails, the real run stays pending with reason `DependencyNeverSatisfied` (`slurm_doctor` lists it): fix the cause, cancel that real run, and launch again.
+6. **More than one GPU and the user didn't fix the count?** Plan the count they asked for, and add in `next:` that `slurm_scaling` on a 1-GPU and an N-GPU short run can check it pays off. Don't hold the launch for it.
 
 ### 4. Plan the real run
 
-`slurm_plan` with `name` (measured runs) or `job_ids: ["<smoke id>"]`, plus:
-- `time`: from history the tool computes it; after a smoke test, compute it yourself: seconds per step × total steps × 1.3, plus startup. If it exceeds the partition limit, plan a chain (`slurm-chain`).
-- `gpus` if the real run uses a different count than the smoke test (from `slurm_scaling` when you ran it);
+`slurm_plan` with `name` (measured runs; then `--mem`, CPUs and GPU memory come from them) or, unmeasured, `gpus`, `gpu_mem`, `mem` and `cpus_per_task` estimated from the code with room to spare, plus:
+- `time`: from history the tool computes it; otherwise the user's estimate × 1.3. If it exceeds the partition limit, plan a chain (`slurm-chain`).
 - `light: true` for inference, evaluation or a small model: GPU slices (MIG) may run it, which often start sooner and can cost no SUs. Without it, the tool still shows a slice as an alternative when the run fits one;
 - `max_su_per_hour` if the user has a budget: GPU types that bill more are left out.
 
@@ -110,7 +102,7 @@ cost:  ≈360–2,612 SU/h depending on where it lands
 → submitting to all five
 ```
 
-Then `slurm_submit` with the script, `remote_dir`, and the arguments from `slurm_plan` exactly (plus `array`, `export` and `script_args` the run needs). The user asked to launch, so don't wait for a yes unless a rule under "When to stop and ask" applies. Your job is done only when the real run is submitted, not just the smoke test.
+Then `slurm_submit` with the script, `remote_dir`, and the arguments from `slurm_plan` exactly (plus `array`, `export`, `script_args` the run needs, and `dependency: "afterok:<smoke id>"` when there is a smoke test). The user asked to launch, so don't wait for a yes unless a rule under "When to stop and ask" applies. Your job is done only when the real run is submitted, not just the smoke test.
 
 ### 6. After
 
