@@ -26,7 +26,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "0.15.0"
+VERSION = "0.15.1"
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 HIGH, LOW = 0, 500000
 JOBID = re.compile(r"^\d+(?:_\d+)?$")
@@ -1544,10 +1544,12 @@ def measured_need(jobs, name, ids, headroom):
         same = [j for j in runs if c and j.get("cpus") == c]
         pool = same if len(same) >= 2 else runs
         longest = max(j["elapsed"] for j in pool)
-        need["time"] = max(longest * 1.5, longest + 15 * 60)  # at least 15 min of slack: one slow run fits
+        # tuned on 880 replayed jobs (half the job names, checked on the other half): longest × 1.5 with at least an
+        # hour of slack, and × 3 when run times vary (longest > 1.25 × median), keeps time-limit failures near 1%
+        need["time"] = max(longest * 1.5, longest + 3600)
         els = [j["elapsed"] for j in pool]
-        if len(els) >= 3 and longest > 1.5 * statistics.median(els):
-            need["time"] = max(need["time"], longest * 2)
+        if len(els) >= 3 and longest > 1.25 * statistics.median(els):
+            need["time"] = max(need["time"], longest * 3)
     return need
 
 
@@ -1740,7 +1742,7 @@ def t_plan(args, cfg):
                  ("--mem", f"{mem:.0f}G" if mem else "script/default", "given" if "mem" in given else
                   (src + f", peak × {1 + need.get('margin', headroom):.1f}" if mem else "-")),
                  ("--time", fmt_time(tsec) if tsec else "script/default", "given" if "time" in given else
-                  (src + ", longest × 1.5 (at least + 15 min)" if tsec else "-"))])]
+                  (src + ", longest × 1.5 (at least + 1 h; × 3 if run times vary)" if tsec else "-"))])]
     if safe:
         lines[1] = (lines[1].replace("longest × 1.5", "longest × 2")
                     .replace(", about one busy core (single-threaded)", ", 1 busy core + 1 (safe mode)")

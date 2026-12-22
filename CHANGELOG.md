@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.15.1] - 2026-12-22
+### Changed
+- `--time` is now the longest run × 1.5 with at least 1 hour of slack, or × 3 when run times vary (longest > 1.25 × median). Tuned with `slurm_replay` on 880 real jobs: the margins were picked on half the job names and checked on the other half. Time-limit failures fell from 3.4% to 1.0%. The limit doesn't change what a job is billed; a longer one can wait longer for backfill.
+
 ## [0.15.0] - 2026-12-22
 ### Added
 - `slurm_replay`: replays your finished jobs, sizing each only from the earlier runs of the same submission, and compares the result with what you requested. It reports memory and CPU efficiency, GB-hours and core-hours, and how many jobs the replayed request would have failed (out of memory, time limit, GPU memory). It can also replay safe mode. Reruns of a job name with new arguments count as unmeasured: slurm-kit smoke-tests those instead of sizing them from other runs. Totals only.
