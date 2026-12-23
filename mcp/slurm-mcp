@@ -26,7 +26,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "0.16.0"
+VERSION = "0.16.1"
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 HIGH, LOW = 0, 500000
 JOBID = re.compile(r"^\d+(?:_\d+)?$")
@@ -1540,9 +1540,15 @@ def measured_need(jobs, name, ids, headroom):
 
     if gpumem:
         need["gpu_mem"] = gpu_need(gpumem)
-        gms = [j["gpumem"] / max(j["gpus"], 1) for j in runs if j.get("gpumem")]
-        if len(gms) >= 3 and max(gms) > 1.3 * statistics.median(gms):
+        # widen only when runs of the same task vary: different array tasks needing different GPU memory is not
+        # variability, and the peak already covers the largest task
+        by_t = {}
+        for j in runs:
+            if j.get("gpumem"):
+                by_t.setdefault(j.get("task"), []).append(j["gpumem"] / max(j["gpus"], 1))
+        if any(len(g) >= 3 and max(g) > 1.3 * statistics.median(g) for g in by_t.values()):
             need["gpu_mem"] = max(need["gpu_mem"], gpumem * 1.25)
+            need["gpu_var"] = True
     utils = [j["gpuutil"] / max(j["gpus"], 1) for j in runs if j.get("gpuutil") is not None and j["gpus"]]
     if utils and max(utils) < 10:
         need["util_note"] = (f"the measured runs barely used the GPU (≤{max(utils):.0f}% per GPU): check that the "
@@ -1807,7 +1813,8 @@ def t_plan(args, cfg):
              table(["", "Value", "From"], [
                  ("GPUs", n, "given" if "gpus" in given else src),
                  ("GPU memory per GPU", f"≥ {gmem:.0f}G" if gmem else ("-" if n == 0 else "unknown (any GPU)"),
-                  "given" if "gpu_mem" in given else (src + ", peak + 5% (at least + 2G)" if gmem else "-")),
+                  "given" if "gpu_mem" in given else (src + (", peak × 1.25 (runs of the same task vary)" if need.get("gpu_var") and "gpu_mem" not in given
+                          else ", peak + 5% (at least + 2G)") if gmem else "-")),
                  ("--cpus-per-task", cpus or "script/default", "given" if "cpus_per_task" in given else
                   (src + (", faster with more CPUs (see note)" if need.get("cpu_note") else
                           ", about one busy core (single-threaded)" if cpus0 == 1 else ", 90th pct busy cores × 1.5") if cpus else "-")),
