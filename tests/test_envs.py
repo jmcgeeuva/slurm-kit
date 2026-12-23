@@ -3,15 +3,17 @@
 
 Runs against the fake Slurm in tests/fakeslurm and fake conda environments; needs bash and nothing else.
 """
-import importlib.machinery, importlib.util, json, os, subprocess, sys, tempfile, unittest
+import json, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
+from unittest import mock
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent
 PICK = ROOT / "skills" / "slurm-gpu-envs" / "assets" / "pick-env.sh"
-loader = importlib.machinery.SourceFileLoader("slurm_mcp", str(ROOT / "mcp" / "slurm-mcp"))
-mcp = importlib.util.module_from_spec(importlib.util.spec_from_loader("slurm_mcp", loader))
-loader.exec_module(mcp)
+_lib = tempfile.TemporaryDirectory()  # the server has no .py ending, so import a copy that does
+shutil.copy(ROOT / "mcp" / "slurm-mcp", Path(_lib.name) / "slurm_mcp.py")
+sys.path.insert(0, _lib.name)
+import slurm_mcp as mcp  # noqa: E402
 
 OLD = "sm_50 sm_60 sm_70 sm_75 sm_80 sm_86 sm_90"
 NEW = "sm_75 sm_80 sm_86 sm_90 sm_100 sm_120"
@@ -51,10 +53,10 @@ class Case(unittest.TestCase):
         self.env("main-new", NEW, {"numpy": "2.1", "timm": "1.0", "torch": "2.11"})
         self.proj = d / "vision"
         script(self.proj / "train.sbatch", "#!/bin/bash\nsource activate main\npython train.py\n")
-        old = dict(os.environ)
-        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(old)))
-        os.environ.update(HOME=str(d / "home"), USER="demo", FAKE_CONDA=str(d / "conda"), FAKE_SLURM_DIR=str(d / "slurm"),
-                          SLURM_KIT_CONFIG=str(d / "cfg" / "config.json"), PATH=f"{d / 'bin'}:{os.environ['PATH']}")
+        patch = mock.patch.dict(os.environ, HOME=str(d / "home"), USER="demo", FAKE_CONDA=str(d / "conda"),
+                                SLURM_KIT_CONFIG=str(d / "cfg" / "config.json"), PATH=f"{d / 'bin'}:{os.environ['PATH']}")
+        patch.start()
+        self.addCleanup(patch.stop)
         for k in ("SLURM_JOB_ID", "SLURM_KIT_ENV_FACTS", "CONDA_PREFIX"):
             os.environ.pop(k, None)
         self.call("config", host="local", out_root=str(d / "out"), env_setup=f"export PATH={d / 'bin'}:$PATH",
@@ -232,13 +234,14 @@ class Plan(Case):
 
 
 class PickEnv(Case):
-    def job(self, gpus, args, body="", job="42000", **env):
+    def job(self, gpus, args, body="", job="42000"):
         if gpus is None:
             script(self.d / "bin" / "nvidia-smi", "#!/bin/bash\nexit 9\n")
         else:
             script(self.d / "bin" / "nvidia-smi", "#!/bin/bash\nprintf '%s\\n' " + " ".join(f"'{g}'" for g in gpus) + "\n")
         text = f'set -euo pipefail\n{body}\nsource "{PICK}" {args}\necho "RUNNING in $CONDA_DEFAULT_ENV"\n'
-        r = subprocess.run(["bash", "-c", text], capture_output=True, text=True, env={**os.environ, "SLURM_JOB_ID": job, **env})
+        with mock.patch.dict(os.environ, SLURM_JOB_ID=job):
+            r = subprocess.run(["bash", "-c", text], capture_output=True, text=True)
         return r.returncode, r.stdout + r.stderr
 
     A6000, B200, PRO = "8.6, NVIDIA RTX A6000", "10.0, NVIDIA B200", "12.0, NVIDIA RTX PRO 6000"

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """A small fake Slurm for the tests, with the same nodes as slurm-kit's demo mode.
 Invoked through links named sbatch, squeue, sinfo, sacct, scontrol, sstat, scancel,
-sshare. State and an sbatch log live in $FAKE_SLURM_DIR."""
+sshare. State and an sbatch log live in state/ next to those links."""
 import json, os, re, shlex, sys
 from datetime import datetime, timedelta
 
-D = os.environ.get("FAKE_SLURM_DIR", "/tmp/fakeslurm")
+D = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "state")
 os.makedirs(D, exist_ok=True)
 STATE = os.path.join(D, "state.json")
 NOW = datetime(2026, 12, 21, 10, 0, 0)
