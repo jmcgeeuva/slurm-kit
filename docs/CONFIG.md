@@ -73,7 +73,7 @@ SLURM_KIT_CONFIG=~/.config/slurm-kit/clusterA.json claude
 On clusters with mixed GPU generations, one conda environment often fails on the newest GPUs ("no kernel image is available"). Instead of excluding those nodes, slurm-kit works out which environment supports which GPU, and each job activates the right one when it starts. The only setup is `env_setup`.
 
 1. **Audit.** Ask "which of my environments work on which GPUs?". slurm-kit reads each environment's PyTorch on the login node and compares the GPU architectures it was compiled for with the cluster's GPUs. No job is submitted and no environment is changed. Launches do this on their own the first time.
-2. **Pair.** If your project's environment doesn't support a GPU type and another one with the same packages does, slurm-kit asks once whether to pair them, and remembers. Pairs are shared by all your projects.
+2. **Pair.** If your project's environment doesn't support a GPU type and another one with the packages your code imports does, slurm-kit asks once whether to pair them, and remembers. Pairs are shared by all your projects.
 3. **Launch.** The launcher replaces your script's `conda activate` line with [`pick-env.sh`](../skills/slurm-gpu-envs/assets/pick-env.sh), which activates the first environment in the list that supports the GPU the job got:
 
    ```bash

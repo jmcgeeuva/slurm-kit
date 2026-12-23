@@ -135,6 +135,13 @@ class Audit(Case):
         self.assertIn(f"main\t{OLD}\t-", self.tsv())
         self.assertNotIn("Not finished", out)
 
+    def test_same_env_under_two_paths_is_audited_once(self):
+        (self.d / "link").symlink_to(self.d / "conda")
+        info = json.loads((self.d / "conda" / "info.json").read_text())
+        info["envs"] += [e.replace("/conda/", "/link/") for e in info["envs"]]
+        (self.d / "conda" / "info.json").write_text(json.dumps(info))
+        self.assertEqual(sorted(mcp.conda_envs(mcp.load_config())), ["main", "main-new"])
+
     def test_broken_env_is_unknown(self):
         self.env("broken", "", {})
         (self.d / "conda" / "envs" / "broken" / "audit.json").unlink()
@@ -192,6 +199,18 @@ class Plan(Case):
         self.assertIn("Closest environment: main-new, but it lacks timm", out)
         self.assertNotIn("Pair them", out)
 
+    def test_only_imported_packages_matter(self):
+        mods = {"numpy": "numpy", "timm": "timm", "torch": "torch", "argparse": "argparse", "PIL": "pillow"}
+        self.env("main", OLD, dict.fromkeys(mods.values(), "1"), mods=mods)
+        self.env("main-new", NEW, {"numpy": "1", "torch": "2"}, mods={"numpy": "numpy", "torch": "torch"})
+        self.call("env_audit")
+        (self.proj / "train.py").write_text("import argparse, os\nimport numpy as np\nfrom torch import nn\n")
+        for a in (["init", "-q"], ["add", "-A"]):
+            subprocess.run(["git", "-C", str(self.proj), *a], check=True)
+        self.assertIn("It has every package of main that the project imports", self.plan())
+        (self.proj / "train.py").write_text("import numpy\ntry:\n    import timm\nexcept ImportError:\n    timm = None\n")
+        self.assertIn("It lacks 1 package(s) that project files import: timm (in train.py)", self.plan())
+
     def test_nothing_left_out_without_facts(self):
         out = self.plan()
         self.assertIn("Not audited yet", out)
@@ -209,6 +228,17 @@ class Plan(Case):
         args = self.plan(name="j").split("slurm_submit arguments:")[1].splitlines()[0]
         self.assertIn("b200", args)
         self.assertNotIn("a100", args)
+
+    def test_old_failures_are_explained_by_the_environment(self):
+        self.call("env_audit")
+        self.assertIn("b200 keeps failing", self.plan(name="clip-b200", envs=["main-new"]))
+        self.assertNotIn("keeps failing", self.plan(name="clip-b200", envs=["main", "main-new"]))
+
+    def test_array_across_environments_is_noted(self):
+        self.call("env_audit")
+        self.pair()
+        self.assertIn("same_env: true", self.plan(array="0-3"))
+        self.assertNotIn("different environments", self.plan(array="0-3", same_env=True))
 
     def test_same_env(self):
         self.call("env_audit")

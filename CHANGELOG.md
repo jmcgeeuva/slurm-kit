@@ -3,7 +3,7 @@
 ## [0.17.0] - 2026-12-23
 ### Added
 - `slurm_env_audit`: which conda environment supports which GPU type, from the GPU architectures its PyTorch was compiled for. It runs on the login node, submits no job and changes no environment. Results are "inferred" until a job completes on that GPU, then "verified". The only setup is `env_setup`.
-- Environment groups (`env_groups`, `project_envs`, `env_declined`). When a project's environment doesn't support a GPU type and another one with the same Python and packages does, `slurm_plan` asks once whether to pair them. Groups are shared by all projects; facts are kept per cluster.
+- Environment groups (`env_groups`, `project_envs`, `env_declined`). When a project's environment doesn't support a GPU type and another one with the same Python does, `slurm_plan` compares the packages the project's code imports and asks once whether to pair them, naming anything the other one lacks. Groups are shared by all projects; facts are kept per cluster.
 - `slurm_plan` prints the environment line for the batch script, and takes `envs` and `same_env` (keep every task in one environment, for runs that are compared with each other). `gpu_cap` names the compute capability of GPU types the built-in table lacks.
 - `tests/test_envs.py` and a fake Slurm in `tests/fakeslurm`.
 ### Changed

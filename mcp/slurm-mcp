@@ -24,6 +24,7 @@ import subprocess
 import sys
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 VERSION = "0.17.0"
@@ -242,6 +243,8 @@ def demo(cmd):
         return "".join(f"RKPRINT {i} demo\n" for i in re.findall(r"echo RKPRINT (\d+)", cmd))
     if "env-facts.tsv" in cmd or "env-runs/" in cmd:
         return ""
+    if cmd.startswith("readlink -f"):
+        return "\n".join(f"/home/demo/miniforge3/envs/{e}" for e in DEMO_ENVS) + "\n"
     if "head -c 20000" in cmd:
         return "#!/bin/bash\nconda activate main\npython train.py\n"
     if cmd.startswith("date +%Y-%m-%dT%H:%M:%S; squeue"):
@@ -642,7 +645,7 @@ def push_facts(cfg):
 
 AUDIT_PY = r'''
 import json, sys, time
-r = {"python": "%d.%d.%d" % sys.version_info[:3], "time": int(time.time()), "pkgs": {}, "ext": []}
+r = {"python": "%d.%d.%d" % sys.version_info[:3], "time": int(time.time()), "pkgs": {}, "mods": {}, "ext": []}
 try:
     from importlib import metadata as md
 except ImportError:
@@ -653,8 +656,13 @@ for d in (md.distributions() if md else ()):
         if not n:
             continue
         r["pkgs"][n] = d.version
-        needs = [q for q in (d.requires or []) if q.lower().startswith("torch") and not q[5:6].isalpha()]
-        if needs and n not in ("torchvision", "torchaudio") and any(str(f).endswith(".so") for f in (d.files or [])):
+        tops = (d.read_text("top_level.txt") or "").split() or set(str(f).split("/")[0].split(".")[0] for f in d.files or [])
+        for t in tops:
+            if t.replace("_", "a").isalnum() and t != "__pycache__":
+                r["mods"][t] = n  # what `import t` needs
+        needs = [q for q in (d.requires or []) if q.lower().startswith("torch") and not q[5:6].isalpha()
+                 and "extra ==" not in q]
+        if needs and n not in ("torchvision", "torchaudio", "triton") and any(str(f).endswith(".so") for f in (d.files or [])):
             r["ext"].append(n)
     except Exception:
         pass
@@ -668,7 +676,7 @@ try:
     r["arches"] = a.split() if a else list(torch.cuda.get_arch_list())
 except Exception as e:
     if "torch" in r["pkgs"]:
-        r["error"] = ("PyTorch did not import: %s" % e)[:200]
+        r["error"] = " ".join(("PyTorch did not import: %s" % e).split())[:200]
 print("RKAUDIT " + json.dumps(r))
 '''
 FINGERPRINT = "LC_ALL=C ls -ldn {p}/conda-meta/history {p}/lib/python3*/site-packages 2>/dev/null | cksum"
@@ -686,8 +694,15 @@ def conda_envs(cfg):
     except ValueError:
         raise ClusterError("conda isn't available in a non-interactive shell on the cluster. Set env_setup with slurm_config "
                            "to the line that makes `conda activate` work there, e.g. \"module load miniforge\".")
-    res, root = {}, info.get("root_prefix") or ""
-    for prefix in info.get("envs") or []:
+    res, root, seen = {}, info.get("root_prefix") or "", set()
+    prefixes = info.get("envs") or []
+    # conda can list one environment under two paths (a home folder and the storage it links to): keep the first
+    real = run("".join(f"readlink -f {shlex.quote(p)} || echo; " for p in prefixes) + "true", cfg).splitlines() if prefixes else []
+    for i, prefix in enumerate(prefixes):
+        path = (real[i] if len(real) == len(prefixes) else "") or prefix
+        if path in seen:
+            continue
+        seen.add(path)
         name = "base" if prefix == root else prefix.rsplit("/", 1)[-1] if "/envs/" in prefix else prefix
         res[prefix if name in res else name] = prefix
     return res
@@ -782,20 +797,25 @@ def t_env_audit(args, cfg):
         facts["evidence"].pop(gone, None)
     # already audited ones last, so a second call finishes what the first had no time for
     todo = sorted(want or found, key=lambda n: (facts["envs"].get(n) or {}).get("audited", 0))
-    start, left = time.time(), []
-    for n in todo:
+    start = time.time()
+
+    def one(n):
         if time.time() - start > 100:
-            left.append(n)
-            continue
+            return None
         try:
-            rec = audit_env(n, found[n], cfg)
+            return audit_env(n, found[n], cfg)
         except ClusterError as e:
             if not str(e).startswith("timed out"):
                 raise
-            rec = {"prefix": found[n], "fingerprint": "", "error": "took too long to answer"}
-        rec["audited"] = int(time.time())
-        store_audit(facts, n, rec)
-        save_facts(cfg, facts)
+            return {"prefix": found[n], "fingerprint": "", "error": "took too long to answer"}
+    left = []
+    with ThreadPoolExecutor(3) as pool:  # each one mostly waits for the file system; three at a time stay light
+        for n, rec in zip(todo, pool.map(one, todo)):
+            if rec is None:
+                left.append(n)
+                continue
+            store_audit(facts, n, dict(rec, audited=int(time.time())))
+            save_facts(cfg, facts)
     note = push_facts(cfg)
     if left:
         note += f"\nNot finished: {len(left)} environment(s) still to audit ({', '.join(left)}). Call again with envs set to those."
@@ -809,7 +829,16 @@ def show_audit(facts, cfg):
     for p, ts in cluster_gpu_types(cfg).items():
         for t in ts:
             parts[t].add(p)
-    caps = {t: gpu_cap(t, cfg, facts) for t in parts}
+    feats = defaultdict(set)
+    if any(MIG.match(t) for t in parts):  # a slice's node features name the GPU it is cut from
+        try:
+            for line in run("sinfo -a -h -o '%G|%f'", cfg).splitlines():
+                gres, _, fs = line.partition("|")
+                for t, _n in GPU_RX.findall(gres):
+                    feats[t].update(fs.split(","))
+        except ClusterError:
+            pass
+    caps = {t: gpu_cap(t, cfg, facts, sorted(feats[t])) for t in parts}
     rows, trouble, missing = [], [], []
     order = sorted(facts["envs"])
     states = {(e, t): env_support(e, caps[t], facts) for e in order for t in parts}
@@ -832,7 +861,7 @@ def show_audit(facts, cfg):
         rank = {"verified": 0, "inferred": 1}
         good = sorted((e for e in order if states[e, t][0] in rank), key=lambda e: rank[states[e, t][0]])
         grow.append((t, "sm_" + caps[t].replace(".", "") if caps[t] else "?", ", ".join(sorted(parts[t])),
-                     ", ".join(f"{e} ({states[e, t][0]})" for e in good[:4]) or "none"))
+                     some([f"{e} ({states[e, t][0]})" for e in good], 6) or "none"))
         if not caps[t]:
             missing.append(f"the compute capability of {t} (set gpu_cap with slurm_config, or it is recorded once a "
                            "pick-env.sh job runs there)")
@@ -920,11 +949,36 @@ def project_envs(args, cfg):
     return res
 
 
-def pair_candidates(envs, caps, facts, cfg):
-    """Environments that could join these to cover capabilities they don't: same Python, and every package of the first
-    environment. Returns [(env, missing packages, changed versions)], complete ones first."""
+STDLIB = getattr(sys, "stdlib_module_names", frozenset(("argparse", "pathlib", "typing", "dataclasses", "enum", "csv")))
+
+
+def project_imports(args, cfg):
+    """{top-level module: [files]} imported by the project's tracked Python files; empty when they can't be read."""
+    if not args.get("remote_dir"):
+        return {}
+    try:
+        out = run(f"{cd_cmd(args['remote_dir'])} && git ls-files -- '*.py' | head -n 5000 | tr '\\n' '\\0' | "
+                  "xargs -0 grep -HoE '^[[:space:]]*(import|from)[[:space:]]+[A-Za-z_][A-Za-z0-9_]*' | "
+                  "sed -E 's/:[[:space:]]*(import|from)[[:space:]]+/|/' | sort -u", cfg)
+    except ClusterError:
+        return {}
+    res = defaultdict(list)
+    for line in out.splitlines():
+        path, _, mod = line.rpartition("|")
+        if mod not in STDLIB:  # some environments carry old backports, e.g. argparse, that nothing needs
+            res[mod].append(path)
+    return res
+
+
+def pair_candidates(envs, caps, facts, cfg, imports=()):
+    """Environments that could join these to cover capabilities they don't: same Python, and the packages of the first
+    environment that the project imports (every package, when its imports aren't known). Returns [(env, missing
+    packages, changed versions)], complete ones first."""
     main = facts["envs"].get(envs[0]) or {}
     base = {k: v for k, v in (main.get("pkgs") or {}).items() if not BUILD_PKGS.match(k)}
+    used = {main["mods"][m] for m in imports if m in (main.get("mods") or {})}
+    if used:
+        base = {k: v for k, v in base.items() if k in used}
     declined, res = set(cfg.get("env_declined") or []), []
     for e, r in facts["envs"].items():
         if e in envs or f"{envs[0]}+{e}" in declined or not base or not r.get("pkgs") or \
@@ -932,9 +986,10 @@ def pair_candidates(envs, caps, facts, cfg):
             continue
         if not any(env_support(e, c, facts)[0] in ("verified", "inferred") for c in caps):
             continue
-        lacks = sorted(k for k in base if k not in r["pkgs"])
-        if len(lacks) <= max(3, len(base) // 10):
-            res.append((e, lacks, sorted(k for k in base if k in r["pkgs"] and r["pkgs"][k] != base[k])))
+        # another package can provide the same module (opencv-python and opencv-python-headless)
+        gives = {main["mods"][m] for m in main.get("mods") or {} if m in (r.get("mods") or {})}
+        lacks = sorted(k for k in base if k not in r["pkgs"] and k not in gives)
+        res.append((e, lacks, sorted(k for k in base if k in r["pkgs"] and r["pkgs"][k] != base[k])))
     return sorted(res, key=lambda x: (len(x[1]), len(x[2])))
 
 
@@ -942,7 +997,7 @@ def some(xs, n=5):
     return ", ".join(xs[:n]) + (f" and {len(xs) - n} more" if len(xs) > n else "")
 
 
-def plan_env_lines(penv, left_out, unknown, good, facts, cfg, array):
+def plan_env_lines(penv, left_out, unknown, good, facts, cfg, args):
     """The plan's environment section: what the job activates, GPU types left out and why, and what to ask."""
     envs, proj = penv["envs"], penv["project"]
     out = ["", "## Environment"]
@@ -963,13 +1018,19 @@ def plan_env_lines(penv, left_out, unknown, good, facts, cfg, array):
     if not facts["envs"]:
         return out
     main = envs[0]
-    cand = pair_candidates(envs, {c for c, _w in left_out.values()}, facts, cfg) if left_out else []
-    full = [c for c in cand if not c[1]]
+    imports = project_imports(args, cfg) if left_out else {}
+    cand = pair_candidates(envs, {c for c, _w in left_out.values()}, facts, cfg, imports) if left_out else []
+    # one that lacks a few packages is still worth asking about: the run may not need them
+    full = [c for c in cand if len(c[1]) <= (3 if imports else 0)]
     if full:
-        e, _lacks, diff = full[0]
+        e, lacks, diff = full[0]
         gets = sorted(t for t, (c, _w) in left_out.items() if env_support(e, c, facts)[0] in ("verified", "inferred"))
-        out.append(f"QUESTION FOR THE USER: {main} can't run on {', '.join(gets)}, but {e} can, and it has every package of "
-                   f"{main}" + (f" ({len(diff)} with another version: {some(diff)})" if diff else "") +
+        out.append(f"QUESTION FOR THE USER: {main} can't run on {', '.join(gets)}, but {e} can. " +
+                   ((f"It lacks {len(lacks)} package(s) that project files import: " + "; ".join(
+                       f"{k} (in {some([f for m, fs in imports.items() if facts['envs'][main]['mods'].get(m) == k for f in fs], 3)})"
+                       for k in lacks) + ". Pair them only if this run doesn't need those")
+                    if lacks else f"It has every package of {main}" + (" that the project imports" if imports else "")) +
+                   (f". {len(diff)} package(s) have another version: {some(diff)}" if diff else "") +
                    f". Pair them{f' for {proj}' if proj else ''}? Jobs keep using {main} wherever it works.")
         yes = {"env_groups": {main: envs + [e]}, **({"project_envs": {proj: main}} if proj else {})}
         out.append(f"If yes: slurm_config {json.dumps(yes)}, then plan again. If no: slurm_config "
@@ -982,9 +1043,8 @@ def plan_env_lines(penv, left_out, unknown, good, facts, cfg, array):
     if not full and proj and not penv["saved"] and penv["from"] != "given":
         out.append(f"QUESTION FOR THE USER: {proj} seems to use {' + '.join(envs)} (from {penv['from']}). Is that the right "
                    "environment for it? If yes: slurm_config " + json.dumps({"env_groups": {main: envs}, "project_envs": {proj: main}}) + ".")
-    if array and len(envs) > 1:
-        caps = {nd["cap"] for nd in good if nd["cap"]}
-        if not any(all(env_support(e, c, facts)[0] != "no" for c in caps) for e in envs):
+    if (args.get("array") or args.get("by_task")) and len(envs) > 1:
+        if any(env_support(main, c, facts)[0] == "no" for c in {nd["cap"] for nd in good}):
             out.append("Note: tasks of this array can run in different environments, and results can differ slightly between "
                        "PyTorch versions. If they are compared with each other, plan again with same_env: true.")
     return out
@@ -2526,11 +2586,13 @@ def t_plan(args, cfg):
         for nd in nodes:
             if not nd["why"] and id(nd) not in keep:
                 nd["why"], nd["now"] = [f"same_env: {one} doesn't support it"], False
-        penv = dict(penv, envs=[one])
+        penv = dict(penv, envs=[one], first=penv["envs"][0])
     good = [nd for nd in nodes if not nd["why"]]
     bad = [nd for nd in nodes if nd["why"]]
-    ask_types = [t for t in ask_types if t not in {k.lower() for k in env_out}]  # already explained by the environment
-    env_lines = plan_env_lines(penv, env_out, env_unknown, good, facts, cfg, bool(args.get("array") or args.get("by_task")))
+    # fast failures on a GPU the project's first environment can't run on are explained by that, not by the GPU
+    caps = {nd["type"].lower(): nd["cap"] for nd in nodes}
+    ask_types = [t for t in ask_types if not penv["envs"] or env_support(penv.get("first", penv["envs"][0]), caps.get(t), facts)[0] != "no"]
+    env_lines = plan_env_lines(penv, env_out, env_unknown, good, facts, cfg, args)
     if not good:
         reasons = sorted({f"{nd['type']}: {', '.join(nd['why'])}" for nd in bad})
         return "\n".join(lines + ["", "No GPU you can use fits this run:", *[f"- {r}" for r in reasons]] + env_lines + slice_alt)

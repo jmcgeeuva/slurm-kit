@@ -34,7 +34,7 @@ A group lists environments that are interchangeable for a project, preferred one
 slurm_config env_groups: {"main": ["main", "main-cu128"]}, project_envs: {"vision": "main"}
 ```
 
-`slurm_plan` suggests a pair when another environment has the same Python and every package, and covers a GPU type the first one doesn't. Pairing is the user's decision: ask once, save the answer (`env_declined: ["main+main-cu128"]` for a no), and it isn't asked again.
+`slurm_plan` suggests a pair when another environment has the same Python, covers a GPU type the first one doesn't, and has the packages the project's code imports. If it lacks up to three of them, the question names the files that import them: say whether this run needs those files, and smoke-test the pair. Pairing is the user's decision: ask once, save the answer (`env_declined: ["main+main-cu128"]` for a no), and it isn't asked again.
 
 ## 3. Pick at job start
 
