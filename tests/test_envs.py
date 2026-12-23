@@ -222,8 +222,16 @@ class Plan(Case):
         out = self.plan()
         self.assertIn("Kept, support unknown: b200", out)
 
-    def test_user_can_keep_or_block(self):
+    def test_allow_does_not_override_the_environment(self):
         self.call("env_audit")
+        self.call("config", gpu_choices={"j": {"b200": "allow"}})
+        for extra in ({}, {"envs": ["main"]}):
+            self.assertNotIn("b200", self.plan(name="j", **extra).split("slurm_submit arguments:")[1].splitlines()[0])
+        self.assertNotIn("QUESTION", self.plan(envs=["main"]))  # chosen for this run, so no pairing question
+
+    def test_user_can_unblock_or_block(self):
+        self.call("env_audit")
+        self.pair()
         self.call("config", gpu_choices={"j": {"b200": "allow", "a100": "block"}})
         args = self.plan(name="j").split("slurm_submit arguments:")[1].splitlines()[0]
         self.assertIn("b200", args)

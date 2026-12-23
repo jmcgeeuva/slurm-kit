@@ -1019,7 +1019,7 @@ def plan_env_lines(penv, left_out, unknown, good, facts, cfg, args):
         return out
     main = envs[0]
     imports = project_imports(args, cfg) if left_out else {}
-    cand = pair_candidates(envs, {c for c, _w in left_out.values()}, facts, cfg, imports) if left_out else []
+    cand = pair_candidates(envs, {c for c, _w in left_out.values()}, facts, cfg, imports) if left_out and penv["from"] != "given" else []
     # one that lacks a few packages is still worth asking about: the run may not need them
     full = [c for c in cand if len(c[1]) <= (3 if imports else 0)]
     if full:
@@ -2567,11 +2567,11 @@ def t_plan(args, cfg):
         if SHORT_PART.search(nd["part"]):
             why.append("interactive/debug partition")
         nd["cap"] = gpu_cap(nd["type"], cfg, facts, nd["feats"])
-        choice = choices.get(nd["type"].lower())
+        choice = choices.get(nd["type"].lower())  # "allow" ends the "keeps failing" question; it can't add support
         state, reason = best_support(penv["envs"], nd["cap"], facts)
         if choice == "block":
             why.append(f"you blocked it for {name}")
-        elif state == "no" and choice != "allow":
+        elif state == "no":
             if not why:  # with another reason too (e.g. too small), a new pair wouldn't bring it back
                 env_out[nd["type"]] = (nd["cap"], reason)
             why.append("no environment of this project supports it")

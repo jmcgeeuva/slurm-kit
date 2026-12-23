@@ -56,4 +56,4 @@ If runs will be compared with each other, keep them in one environment: `slurm_p
 2. Create it only after the user says yes, under a new name. Never change an existing environment.
 3. Run `slurm_env_audit envs: ["<new name>"]`, then add it to the group. If the audit shows it doesn't cover the GPU, say so and don't pair it.
 
-If the user wants the type kept or blocked instead, save `gpu_choices` (`"allow"` or `"block"`) for that job name.
+`gpu_choices: "allow"` for a job name undoes a block and stops the "keeps failing" question. It never sends a job to a GPU its environments are known not to support.
