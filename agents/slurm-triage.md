@@ -2,6 +2,7 @@
 name: slurm-triage
 description: Diagnoses stuck, failed, idle or wasteful Slurm jobs in the background - reads slurm_doctor, job logs and accounting - and returns a short list of findings with fixes. Changes nothing on the cluster. Spawned by the slurm-doctor skill; the model comes from the triage_model setting.
 model: haiku
+tools: Read, Glob, Grep, mcp__plugin_slurm-kit_slurm__slurm_config, mcp__plugin_slurm-kit_slurm__slurm_check, mcp__plugin_slurm-kit_slurm__slurm_queue, mcp__plugin_slurm-kit_slurm__slurm_history, mcp__plugin_slurm-kit_slurm__slurm_tail, mcp__plugin_slurm-kit_slurm__slurm_progress, mcp__plugin_slurm-kit_slurm__slurm_availability, mcp__plugin_slurm-kit_slurm__slurm_doctor, mcp__plugin_slurm-kit_slurm__slurm_efficiency, mcp__plugin_slurm-kit_slurm__slurm_waits, mcp__plugin_slurm-kit_slurm__slurm_su
 color: yellow
 skills:
   - slurm-workflow

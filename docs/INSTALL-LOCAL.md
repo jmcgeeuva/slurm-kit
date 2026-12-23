@@ -23,10 +23,10 @@ module spider python
 ```
 
 ```bash
-echo 'module load miniforge' >> ~/.bashrc
+module load miniforge
 ```
 
-Use whatever module your site provides. What matters is that `python3 --version` prints 3.9+ in a fresh login shell, because that is how the agent starts the server.
+Use whatever module your site provides, and load it in the shell before you start `claude`: the agent starts the server with that shell's `python3`. If you'd rather not load it each time, add the same line to your shell's startup file yourself.
 
 ## 2. Install Claude Code on the cluster
 

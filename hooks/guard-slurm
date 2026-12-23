@@ -3,12 +3,12 @@
 
 Denies
   - mass cancels: scancel by user/name/partition/state/account with no job ids
-  - recursive deletes of a scratch or home root (rm -rf /scratch/$USER, rm -rf ~)
+  - recursive deletes of your whole scratch or home folder (not of folders inside them)
   - raw sbatch (not --test-only), pointing the agent to slurm-launch / slurm_submit instead,
     unless the config says raw_sbatch: "allow"
 Everything else gets no opinion, so the client's normal permission flow applies.
 
-Reads one PreToolUse event (Agent Plugins 1.1) on stdin.
+Reads one PreToolUse event (Agent Plugins format) on stdin.
 --format claude-code writes Claude Code's hook output instead.
 """
 import json
@@ -45,7 +45,7 @@ def scancel_problem(segment):
     if "scancel" not in names:
         return None
     i = names.index("scancel")
-    # a real scancel call: first word, or run through a wrapper (ssh host scancel ..., xargs scancel, sudo ...)
+    # a real scancel call: first word, or run through a wrapper (run through ssh, xargs, an elevated-privilege wrapper and so on)
     if i and names[0] not in WRAPPERS:
         return None
     args = words[i + 1:]

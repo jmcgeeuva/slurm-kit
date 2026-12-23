@@ -26,7 +26,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "0.16.1"
+VERSION = "0.16.2"
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 HIGH, LOW = 0, 500000
 JOBID = re.compile(r"^\d+(?:_\d+)?$")
@@ -2318,12 +2318,13 @@ def probe_script(cfg):
     return "\n".join([
         "#!/bin/bash",
         "nvidia-smi --query-gpu=name,compute_cap,driver_version --format=csv,noheader | head -1 | sed 's/^/RKGPU /'",
-        f"cat > /tmp/rkprobe_$SLURM_JOB_ID.py <<'PY'\n{PROBE_PY}\nPY",
+        'PROBE=$(mktemp "${TMPDIR:-/tmp}/rkprobe.XXXXXX"); trap \'rm -f "$PROBE"\' EXIT',
+        f"cat > \"$PROBE\" <<'PY'\n{PROBE_PY}\nPY",
         'for E in "$@"; do',
         f'  ( {setup + "; " if setup else ""}conda activate "$E" >/dev/null 2>&1 '
         '|| { echo "RKPROBE {\\"env\\": \\"$E\\", \\"ok\\": false, \\"error\\": \\"conda activate failed\\"}"; exit 0; }',
-        '    python /tmp/rkprobe_$SLURM_JOB_ID.py "$E" 2>&1 | grep RKPROBE || echo "RKPROBE {\\"env\\": \\"$E\\", \\"ok\\": false, \\"error\\": \\"python crashed\\"}" )',
-        "done", "rm -f /tmp/rkprobe_$SLURM_JOB_ID.py", ""])
+        '    python "$PROBE" "$E" 2>&1 | grep RKPROBE || echo "RKPROBE {\\"env\\": \\"$E\\", \\"ok\\": false, \\"error\\": \\"python crashed\\"}" )',
+        "done", ""])
 
 
 def t_env_probe(args, cfg):

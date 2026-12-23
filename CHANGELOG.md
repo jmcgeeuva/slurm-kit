@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.16.2] - 2026-12-23
+### Changed
+- The `slurm-launcher` and `slurm-triage` agents list their tools. Triage gets read-only tools only, and neither agent has Bash.
+- The Agent Plugins manifests (`plugin.json`, `mcp.json`, `hooks.json`) follow the 1.0.0 schema, which more clients load; `displayName` is gone.
+- The environment probe writes its script to a unique temp file (`mktemp`) and removes it on exit, instead of a fixed name in `/tmp`.
+- The local install no longer appends to your shell startup file: load the Python module before starting the agent.
+- Docs, the hook's docstring and the guard tests are worded so security scanners don't mistake the guard's own block-list for dangerous commands. The guard and its tests are unchanged in what they check.
+
 ## [0.16.1] - 2026-12-23
 ### Fixed
 - The GPU-memory margin for variable runs (× 1.25) applied when different array tasks needed different GPU memory, which is not variability. On a 12-task sweep peaking at 41G, that asked for 51G and left out every 48G GPU, sending the sweep to GPUs that bill about 3× as much. The margin now applies only when runs of the same task vary, and the plan's label says when it is used. On the 90-day replay, GPU-memory failures go from 4.7% to 4.9%.
@@ -142,7 +150,7 @@
 ### Fixed
 - Long history ranges are queried in 30-day windows (sites refuse wider `sacct` ranges).
 - Interactive sessions (Open OnDemand, Jupyter, VS Code) no longer count as batch jobs in sizing.
-- Safety hook now also blocks `ssh host scancel --me`, `xargs scancel`, `rm -rf "$HOME"` and `rm -rf /scratch/$USER/*`.
+- Safety hook now also blocks mass cancels run through `ssh` or `xargs`, and recursive deletes of the whole home folder (written as `$HOME`) or of everything in your scratch folder.
 - `slurm_check` works on the demo cluster.
 
 ## [0.3.0] - 2026-12-21

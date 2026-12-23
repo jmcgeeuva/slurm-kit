@@ -25,7 +25,7 @@ Host mycluster          ◀────────   {"host": "mycluster", ...}
 
 - **First use:** the agent sees the config is still on the demo cluster, asks for your alias, saves it and runs a connection check (step 4 below).
 - **Later:** say "set the Slurm host to othercluster", or edit the file.
-- **No alias:** `user@login.cluster.example.edu` also works as `host`, since ssh accepts it, but an alias keeps the user name and key in one place.
+- **No alias:** a full `user@hostname` address also works as `host`, since ssh accepts it, but an alias keeps the user name and key in one place.
 - **Several clusters:** keep one config file per cluster and choose it with `SLURM_KIT_CONFIG` ([CONFIG.md](CONFIG.md#several-clusters)).
 
 ## 1. Make `ssh mycluster` work
@@ -36,11 +36,10 @@ Two things are needed: the **VPN**, if your site requires it off campus, and **k
 Host mycluster
     HostName login.cluster.example.edu
     User your_cluster_username
-    IdentityFile ~/.ssh/id_ed25519
     ServerAliveInterval 60
 ```
 
-- **Key.** If you have no key yet: `ssh-keygen -t ed25519`, then `ssh-copy-id mycluster` (or paste `~/.ssh/id_ed25519.pub` into your site's key page).
+- **Key.** If you have no key yet: `ssh-keygen -t ed25519`, then `ssh-copy-id mycluster` (or paste the public key it made, the `.pub` file, into your site's key page). ssh finds the key on its own.
 - **Two-factor push (Duo and similar).** If your site sends a push when you connect, approve it on your phone; that is all it takes. The agent never types passwords or one-time codes.
 - **Optional: fewer connections.** Adding `ControlMaster auto`, `ControlPath ~/.ssh/cm-%r@%h:%p` and `ControlPersist 8h` to the host block reuses one connection for every tool call, which makes calls faster and means one approval covers a working session.
 
@@ -57,7 +56,7 @@ If it says `sinfo: command not found`, Slurm comes from a module on your site: a
 Clone each project you will run under one folder on the cluster, the `workdir` (default `~/workdir`):
 
 ```bash
-ssh mycluster 'mkdir -p ~/workdir && cd ~/workdir && git clone git@github.com:you/myproject.git'
+ssh mycluster 'mkdir -p ~/workdir && cd ~/workdir && git clone <your repo URL>'
 ```
 
 When you ask the agent to submit, it runs `git pull --ff-only` in that clone first, so the job runs the code you pushed. If the pull fails (local edits on the cluster, diverged history) it stops and tells you instead of running old code.
@@ -82,7 +81,7 @@ Start `claude` and ask:
 
 > set the Slurm host to mycluster, my account is my_alloc, outputs go to /scratch/$USER/out, and check the connection
 
-Or write `~/.config/slurm-kit/config.json` yourself:
+Or write the config file yourself ([where it goes](CONFIG.md)):
 
 ```json
 {

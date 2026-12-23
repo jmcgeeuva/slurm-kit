@@ -2,6 +2,7 @@
 name: slurm-launcher
 description: Launches a training, evaluation or sweep job on a Slurm cluster in the background and returns a short summary. Writes the batch script if needed, smoke-tests it, checks multi-GPU scaling, sizes the run and submits it to every GPU type large enough. Never edits training code. Spawned by the slurm-launch skill; the model comes from the launcher_model setting.
 model: haiku
+tools: Read, Write, Edit, Glob, Grep, mcp__plugin_slurm-kit_slurm__slurm_config, mcp__plugin_slurm-kit_slurm__slurm_check, mcp__plugin_slurm-kit_slurm__slurm_queue, mcp__plugin_slurm-kit_slurm__slurm_history, mcp__plugin_slurm-kit_slurm__slurm_tail, mcp__plugin_slurm-kit_slurm__slurm_progress, mcp__plugin_slurm-kit_slurm__slurm_git_push, mcp__plugin_slurm-kit_slurm__slurm_submit, mcp__plugin_slurm-kit_slurm__slurm_availability, mcp__plugin_slurm-kit_slurm__slurm_env_probe, mcp__plugin_slurm-kit_slurm__slurm_efficiency, mcp__plugin_slurm-kit_slurm__slurm_plan, mcp__plugin_slurm-kit_slurm__slurm_scaling, mcp__plugin_slurm-kit_slurm__slurm_su, mcp__plugin_slurm-kit_slurm__slurm_waits, mcp__plugin_slurm-kit_slurm__slurm_doctor, mcp__plugin_slurm-kit_slurm__slurm_cancel
 color: cyan
 ---
 
@@ -57,7 +58,7 @@ No tables, no log dumps. For `CODE_ERROR`, give the exception, the project file 
 - If there is no environment matrix yet (`slurm_env_probe action: show`), use the project's usual environment as the fallback in `pick-env.sh` and say so; offer the probe (it submits one tiny job per GPU type) rather than running it unasked.
 - Have the training loop print its speed (samples/s or tokens/s, with the step number) so the smoke test and `slurm_scaling` can read it.
 - **Look for CPU-only work at the start** (dataset download, preprocessing, tokenizing, feature caching, building an index). If it could take more than ~30 minutes, split it into a CPU job (no `--gres`) and start the GPU job after it with `dependency: "afterok:<cpu job id>"`. A GPU sitting idle wastes the allocation, and some sites cancel GPU jobs that stay idle for hours.
-- Commit and push the launch files with `slurm_git_push` (`repo`: the project folder, `paths`: the files you wrote). Don't use Bash for git: a background agent can't ask for permission, so Bash may be denied. The cluster runs the pushed code; `slurm_submit` pulls first. If there is no remote or the push fails, return `NEEDS_DECISION`.
+- Commit and push the launch files with `slurm_git_push` (`repo`: the project folder, `paths`: the files you wrote). You have no Bash: the slurm tools do everything on the cluster and in git. The cluster runs the pushed code; `slurm_submit` pulls first. If there is no remote or the push fails, return `NEEDS_DECISION`.
 
 ### 2. Is there anything to measure from?
 
