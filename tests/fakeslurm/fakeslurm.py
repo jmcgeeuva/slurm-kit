@@ -142,6 +142,8 @@ def squeue(argv):
     if "-j" in argv or any(a.startswith("--jobs") for a in argv):
         ids = (opt(argv, "-j", "--jobs") or "").split(",")
         jobs = [j for j in jobs if str(j["id"]) in ids]
+    if "-a" not in argv and "--all" not in argv:  # like a site whose GPU partitions are hidden
+        jobs = [j for j in jobs if j["part"] != "gpu"]
     if opt(argv, "-u", "--user"):
         jobs = [j for j in jobs if j.get("user") != "other"]
     nm = opt(argv, "-n", "--name")

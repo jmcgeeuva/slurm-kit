@@ -255,6 +255,12 @@ class Plan(Case):
         script(self.proj / "train.sbatch", "#!/bin/bash\nsource scripts/pick-env.sh main main-new\n")
         self.assertNotIn("Warning", self.call("submit", **args, allow_duplicate=True))
 
+    def test_duplicate_in_a_hidden_partition_is_refused(self):
+        args = dict(script="train.sbatch", remote_dir=str(self.proj), gres="gpu:1", partition="gpu", job_name="x")
+        self.call("submit", **args)
+        with self.assertRaisesRegex(mcp.ClusterError, "already queued"):
+            self.call("submit", **args)
+
     def test_settings_merge_and_reject_shell(self):
         self.call("config", project_envs={"a": "x"})
         self.call("config", project_envs={"b": "y"})

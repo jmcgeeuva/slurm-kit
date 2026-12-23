@@ -11,6 +11,7 @@
 - The launcher replaces the script's `conda activate` line with `pick-env.sh` and commits it as a launch change.
 - If the user can't be asked, the launcher uses only what was already approved and reports the open question.
 ### Fixed
+- The duplicate check, the retry after a busy scheduler, `slurm_cancel`, `slurm_doctor` and the planner's view of your own jobs missed jobs in hidden partitions, which some sites use for each GPU type. They now read all partitions.
 - `slurm_plan`, `slurm_submit` and `slurm_availability` accepted a GPU type when any probed environment worked there, even one the job doesn't use. They now check the project's own environments. In a real sweep, a task landed on a GPU its environment didn't support and failed after 21 seconds.
 - `pick-env.sh` ended the job under `set -o pipefail` when `nvidia-smi` was missing, and needed `conda init` even when `conda` was on `PATH`.
 

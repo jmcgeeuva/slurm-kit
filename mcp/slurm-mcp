@@ -486,7 +486,7 @@ def script_job_name(args, cfg, rdir):
 def scout_hint(cfg):
     if cfg.get("gpu_scout") != "auto":
         return ""
-    out = run('squeue -u $USER -h -t PD -o "%i|%r|%V"', cfg)
+    out = run('squeue -a -u $USER -h -t PD -o "%i|%r|%V"', cfg)
     waiting = []
     for line in out.splitlines():
         p = line.split("|")
@@ -1103,7 +1103,7 @@ def t_submit(args, cfg):
                 "user_request with the user's own words asking for it. (Limit: max_fast_failures = "
                 f"{limit}; 0 turns it off.)")
     if not args.get("allow_duplicate"):
-        dup = run(f"squeue -u $USER -h -t PD,R,CF -n {shlex.quote(name)} -o %i", cfg).split()
+        dup = run(f"squeue -a -u $USER -h -t PD,R,CF -n {shlex.quote(name)} -o %i", cfg).split()
         if dup:
             raise ClusterError(f"a job named {name} is already queued or running ({', '.join(dup)}). "
                                "Pass allow_duplicate: true if a second copy is intended.")
@@ -1168,7 +1168,7 @@ def t_submit(args, cfg):
                 raise
             # Slurm may have accepted the job despite the error: look before retrying
             time.sleep(10)
-            seen = run(f"squeue -u $USER -h -n {shlex.quote(name)} -o %i", cfg).split()
+            seen = run(f"squeue -a -u $USER -h -n {shlex.quote(name)} -o %i", cfg).split()
             new = [s for s in seen if s not in ids]
             out = new[-1] if new else run(cmd, cfg, timeout=180)
         jid = out.strip().splitlines()[-1].split(";")[0]
@@ -1978,7 +1978,7 @@ def t_availability(args, cfg):
         "echo ==NODES", 'sinfo -a -N -h -O "NodeHost:|,Partition:|,Gres:|,GresUsed:|,StateCompact:|"',
         "echo ==PARTS", "scontrol -a -o show partition",
         "echo ==PEND", 'squeue -a -h -t PD -o "%P|%b"',
-        "echo ==MINE", 'squeue -u $USER -h -o "%T|%b|%r|%P"',
+        "echo ==MINE", 'squeue -a -u $USER -h -o "%T|%b|%r|%P"',
         "echo ==SHARE", "sshare -U -h -P -o Account,FairShare 2>/dev/null",
         "echo ==QOS", "for q in $(sacctmgr -n -P show assoc user=$USER format=QOS 2>/dev/null | tr ',' '\\n' | sort -u); "
                       "do sacctmgr -n -P show qos $q format=Name,MaxTRESPU,MaxJobsPU,MaxWall 2>/dev/null; done",
@@ -2084,7 +2084,7 @@ PLAN_CMD = "; ".join([
     "echo ==GNODES", "sinfo -a -N -h -O 'NodeHost:|,Partition:|,Gres:|,GresUsed:|,StateCompact:|,CPUsState:|,Memory:|,AllocMem:|,Features:|'",
     "echo ==PARTS", "scontrol -a -o show partition",
     "echo ==PEND", "squeue -a -h -t PD -o '%P|%b'",
-    "echo ==MINE", "squeue -u $USER -h -o '%T|%b|%r|%P'",
+    "echo ==MINE", "squeue -a -u $USER -h -o '%T|%b|%r|%P'",
     "echo ==SHARE", "sshare -U -h -P -o Account,FairShare 2>/dev/null",
     "echo ==GROUPS", "id -Gn"])
 
@@ -3124,10 +3124,10 @@ def idle_gpu_rows(running, cfg, min_minutes=20):
 def t_doctor(args, cfg):
     days = int(args.get("days", 2))
     out = sections(run(
-        "echo ==Q; squeue -u $USER -h -t PD,R,CF,S -o '%i|%j|%T|%r|%E'; "
+        "echo ==Q; squeue -a -u $USER -h -t PD,R,CF,S -o '%i|%j|%T|%r|%E'; "
         f"echo ==DONE; sacct -u $USER -X -n -P -S now-{days}days "
         "--format=JobID,JobName,State,ExitCode,Elapsed,Timelimit,StdOut; "
-        "echo ==RUN; squeue -u $USER -h -t R -o '%i|%j|%b|%M|%P|%A'", cfg, timeout=90))
+        "echo ==RUN; squeue -a -u $USER -h -t R -o '%i|%j|%b|%M|%P|%A'", cfg, timeout=90))
     queue = [l.split("|") for l in out["Q"] if l.count("|") >= 4]
     rows_bad, rows_wait = [], []
     for jid, name, state, reason, dep in queue:
@@ -3248,7 +3248,7 @@ def t_cancel(args, cfg):
     # jobs slurm-kit submitted were sized from measurements; a second guess must not cancel them. Only the user can,
     # except jobs that can never start (a failed dependency), which are safe to clear.
     try:
-        q = run(f"squeue -h -j {','.join(ids)} -o '%i|%k|%r'", cfg)
+        q = run(f"squeue -a -h -j {','.join(ids)} -o '%i|%k|%r'", cfg)
     except ClusterError:
         q = ""
     guarded = sorted({l.split("|")[0] for l in q.splitlines()
