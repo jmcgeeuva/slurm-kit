@@ -242,8 +242,9 @@ def sacct(argv):
             continue
         if opt(argv, "--name") and name not in opt(argv, "--name").split(","):
             continue
+        ngpu = (re.search(r"gres/gpu:\w+=(\d+)", tres) or [0, 0])[1]
         base = {"JobID": str(jid), "JobIDRaw": str(jid), "JobName": name, "Partition": part, "Account": "demo_alloc", "AllocCPUS": re.search(r"cpu=(\d+)", tres).group(1),
-                "State": st, "ExitCode": ex, "Elapsed": el, "ElapsedRaw": str(to_sec(el)), "Timelimit": lim, "AllocTRES": f"billing=500,{tres},node=1",
+                "State": st, "ExitCode": ex, "Elapsed": el, "ElapsedRaw": str(to_sec(el)), "Timelimit": lim, "AllocTRES": f"billing=500,{tres},gres/gpu={ngpu},node=1",
                 "ReqMem": req, "MaxRSS": "", "Start": start, "End": "", "NodeList": "gpu-node030", "StdOut": f"{os.environ.get('FAKE_LOGS', '/scratch/demo/out/logs')}/{name}_{jid}.out",
                 "WorkDir": "/home/demo/workdir", "TotalCPU": el, "ReqTRES": tres, "Submit": start, "Eligible": start,
                 "Start": (datetime.fromisoformat(start) + timedelta(minutes={"a100": 47, "a6000": 3, "b200": 220}.get((re.search(r"gpu:(\w+)=", tres) or [0, ""])[1], 0))).isoformat()}

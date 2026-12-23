@@ -2572,8 +2572,9 @@ def t_plan(args, cfg):
         if choice == "block":
             why.append(f"you blocked it for {name}")
         elif state == "no" and choice != "allow":
+            if not why:  # with another reason too (e.g. too small), a new pair wouldn't bring it back
+                env_out[nd["type"]] = (nd["cap"], reason)
             why.append("no environment of this project supports it")
-            env_out[nd["type"]] = (nd["cap"], reason)
         elif state == "unknown" and penv["envs"] and not why:
             env_unknown[nd["type"]] = reason
         nd["why"] = why

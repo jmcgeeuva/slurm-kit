@@ -232,6 +232,7 @@ class Plan(Case):
     def test_old_failures_are_explained_by_the_environment(self):
         self.call("env_audit")
         self.assertIn("b200 keeps failing", self.plan(name="clip-b200", envs=["main-new"]))
+        self.assertNotIn("QUESTION FOR THE USER: main-new", self.plan(envs=["main-new"]))  # the v100 is too small anyway
         self.assertNotIn("keeps failing", self.plan(name="clip-b200", envs=["main", "main-new"]))
 
     def test_array_across_environments_is_noted(self):
