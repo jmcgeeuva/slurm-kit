@@ -6,31 +6,31 @@ version: 2
 scanner_version: 2.13.9
 rules: []
 fingerprints:
-- hash: sha256:c7a6a9094a6b0159c5bac868dc6991740f68b604565b26158d684bf531ddb5eb
+- hash: sha256:c9db04b396aeffdbf541010c96c90ac56dee235c7c45475ff8a410f1530c6942
   rule_id: AST4
   file: mcp/slurm-mcp
   reason: "Expected: the server's job is to run Slurm commands (over ssh, or locally on the cluster) and git in the user's own project. Every call passes an argument list (no shell=True), closes stdin and has a timeout."
-- hash: sha256:07ccfa0c386d3b9af5c47ecd249e0876f198837993335bb0bc25834e3701c565
+- hash: sha256:be4c02bfdba57f5097e63d70c6f2d7a29a12de245f6b5f7d6f8573aa81c896c5
   rule_id: AST4
   file: mcp/slurm-mcp
   reason: "Expected: the server's job is to run Slurm commands (over ssh, or locally on the cluster) and git in the user's own project. Every call passes an argument list (no shell=True), closes stdin and has a timeout."
-- hash: sha256:a65966698d4229a1b20f64461f43c223419cf16a49edd97d95d4147a084399d1
+- hash: sha256:284db01ead0c36dca1e7335e394b0f0b38b566b40bcf44efc7b1b568e9686e61
   rule_id: AST4
   file: mcp/slurm-mcp
   reason: "Expected: the server's job is to run Slurm commands (over ssh, or locally on the cluster) and git in the user's own project. Every call passes an argument list (no shell=True), closes stdin and has a timeout."
-- hash: sha256:553861f991ed835f48cc8c53a0e6245b98812e5ebb2c81b28d1f94b6e667d3d0
+- hash: sha256:6beb8ed59176a1952fb3247fe2c8f8fb5af0ab0caa7a49a8174ef7679be4f5e0
   rule_id: AST4
   file: mcp/slurm-mcp
   reason: "Expected: the server's job is to run Slurm commands (over ssh, or locally on the cluster) and git in the user's own project. Every call passes an argument list (no shell=True), closes stdin and has a timeout."
-- hash: sha256:60a5ffd34122e2ed5f59e142fcd104ee9f5cacd9f6c57ad699296c6e30f1f54e
+- hash: sha256:8a554bcf25f2d663d379dcedd8afa359436582e330b3e3d412f78440dcfe7b71
   rule_id: AST4
   file: tests/test_envs.py
   reason: "Test only: runs the plugin's own pick-env.sh in bash with fake conda and nvidia-smi commands, and git init/add, all in a temporary folder."
-- hash: sha256:a3305277560fe7922c198208ebda8a49aacb9250a8aa77bdb2c2eaaf7202c8ba
+- hash: sha256:0dae5b161dcf7f8ab678e55f6287b070c093df11f210021f196b423c67d52009
   rule_id: AST4
   file: tests/test_envs.py
   reason: "Test only: runs the plugin's own pick-env.sh in bash with fake conda and nvidia-smi commands, and git init/add, all in a temporary folder."
-- hash: sha256:433e6f35de769156db47ff2b8bb3cfba55e22c2f102975ac84008a1ea784a659
+- hash: sha256:ea339fa157aca343d3733dbf57d3ad04f1b6653f042927358f4ebd12cdc33365
   rule_id: AST4
   file: tests/test_envs.py
   reason: "Test only: runs the plugin's own pick-env.sh in bash with fake conda and nvidia-smi commands, and git init/add, all in a temporary folder."
