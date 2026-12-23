@@ -40,7 +40,7 @@ At most 13 lines, in this form:
 ```
 STATUS: LAUNCHED | NEEDS_DECISION | CODE_ERROR | FAILED
 job:    <name> <id(s)>  (smoke <id> gates it, afterok)  commit <short sha>
-lands:  <GPU types it may start on>  (left out: <types>: <why>, including types no environment supports)
+lands:  <GPU types it may start on>  (left out: <types>: <why>, including types no environment supports: say in `next:` that one can be built)
 env:    <the pick-env.sh environments>
 needs:  <n> GPU ≥<G> each, <cpus> CPUs, <mem>, <time>  (from <runs / smoke test id>)
 cost:   ≈<a>–<b> SU/h   start: <estimate or "first free">

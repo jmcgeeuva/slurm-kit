@@ -6,7 +6,7 @@ The `slurm` MCP server (`mcp/slurm-mcp`) exposes these tools. You rarely call th
 
 | Tool | Arguments | What it does |
 |---|---|---|
-| `slurm_config` | `host`, `account`, `out_root`, `workdir`, `gpu_scout`, `scout_min_pending`, `env_setup`, `envs`, `env_groups`, `project_envs`, `env_declined`, `gpu_mem`, `gpu_cap`, `launch_partitions`, `gpu_idle_hours`, `launcher_model`, `triage_model` | Shows the config, or saves the given settings. See [CONFIG.md](CONFIG.md). |
+| `slurm_config` | `host`, `account`, `out_root`, `workdir`, `gpu_scout`, `scout_min_pending`, `env_setup`, `envs`, `env_groups`, `project_envs`, `env_declined`, `env_build`, `gpu_mem`, `gpu_cap`, `launch_partitions`, `gpu_idle_hours`, `launcher_model`, `triage_model` | Shows the config, or saves the given settings. See [CONFIG.md](CONFIG.md). |
 | `slurm_check` | | Checks the cluster is reachable and Slurm is on `PATH`; prints user, host and Slurm version. |
 
 ## Watching jobs
@@ -44,5 +44,6 @@ The `slurm` MCP server (`mcp/slurm-mcp`) exposes these tools. You rarely call th
 | `slurm_su` | `days` (30) or `since` (a date), `top` | Service units used: total, mean, median, 90th percentile and largest per job, GPU-job share, and breakdowns by partition, job name and month. Computed as each job's Slurm billing rate × run time from one light `sacct` read; your site's allocation ledger may charge differently. |
 | `slurm_waits` | `days` (default 30) | Your own queue waits (start minus eligible time, so dependencies don't count): median, 90th percentile and longest by partition and GPU type/count, and by requested time limit. |
 | `slurm_env_audit` | `action` (`run`/`show`), `envs` | Which conda environment supports which GPU type, read from each environment's PyTorch on the login node: Python, PyTorch, CUDA build, compiled GPU architectures, compatible GPUs (inferred or verified), problems and what isn't known. Submits no job and changes no environment; writes one facts file in your cluster home for `pick-env.sh`. |
+| `slurm_env_build` | `action` (`plan`/`create`/`collect`), `base`, `name`, `gpu_types`, `remote_dir`, `script`, `torch`, `cuda`, `packages`, `pins`, `partition`, `user_request` | Builds a new environment for GPU types the project's one can't run on. `plan` shows packages and commands and changes nothing; `create` needs your approval; `collect` audits the result and pairs it if it supports the GPUs. Never changes an existing environment. |
 | `slurm_env_probe` | `action` (`submit`/`collect`/`show`), `gpu_types`, `envs`, `partition`, `time` | Optional, submits jobs. Tests each conda environment on each GPU type with a tiny job and saves the result matrix. |
 | `slurm_availability` | `partitions`, `script`, `remote_dir`, `gres`, `time`, `envs` | GPU scout (on by default; `gpu_scout: "off"` disables it): free and in-use GPUs per partition and type, pending demand, your caps, fair-share and upcoming reservations, as totals only; with a script, a start estimate per candidate partition via `sbatch --test-only`. |

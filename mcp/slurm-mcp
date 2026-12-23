@@ -27,7 +27,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.17.0"
+VERSION = "0.18.0"
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 HIGH, LOW = 0, 500000
 JOBID = re.compile(r"^\d+(?:_\d+)?$")
@@ -369,7 +369,7 @@ def t_config(args, cfg):
     keys = ("host", "account", "out_root", "workdir", "gpu_scout", "env_setup", "envs", "scout_min_pending", "gpu_mem",
             "launch_partitions", "gpu_idle_hours", "launcher_model", "triage_model", "raw_sbatch", "raw_scancel", "max_fast_failures", "gpu_choices", "auto_retry",
             "watch_auto_stop", "watch_recheck_minutes", "watch_max_pause_hours", "relaunch_on_node_oom", "safe_mode",
-            "gpu_cap", "env_groups", "project_envs", "env_declined")
+            "gpu_cap", "env_groups", "project_envs", "env_declined", "env_build")
     changes = {k: v for k, v in args.items() if k in keys and v not in (None, "")}
     for k in ("watch_auto_stop", "relaunch_on_node_oom", "safe_mode", "auto_retry"):
         if k in changes and not isinstance(changes[k], bool):
@@ -381,6 +381,8 @@ def t_config(args, cfg):
             changes[k] = "passthrough"
         if changes.get(k) not in (None, "redirect", "passthrough"):
             raise ClusterError(f"{k} must be redirect or passthrough")
+    if changes.get("env_build") not in (None, "login", "job"):
+        raise ClusterError("env_build must be login or job")
     for k in ("launcher_model", "triage_model"):
         if changes.get(k) not in (None,) + AGENT_MODELS:
             raise ClusterError(f"{k} must be one of: {', '.join(AGENT_MODELS)}")
@@ -645,7 +647,7 @@ def push_facts(cfg):
 
 AUDIT_PY = r'''
 import json, sys, time
-r = {"python": "%d.%d.%d" % sys.version_info[:3], "time": int(time.time()), "pkgs": {}, "mods": {}, "ext": []}
+r = {"python": "%d.%d.%d" % sys.version_info[:3], "time": int(time.time()), "pkgs": {}, "mods": {}, "ext": [], "direct": {}}
 try:
     from importlib import metadata as md
 except ImportError:
@@ -656,6 +658,11 @@ for d in (md.distributions() if md else ()):
         if not n:
             continue
         r["pkgs"][n] = d.version
+        du = d.read_text("direct_url.json")  # installed from git, a URL or a folder, not by name from PyPI
+        if du and (d.read_text("INSTALLER") or "").strip() != "conda":
+            du = json.loads(du)
+            v = du.get("vcs_info") or {}
+            r["direct"][n] = (v.get("vcs", "") + "+" if v else "") + du.get("url", "?") + ("@" + v["commit_id"] if v.get("commit_id") else "")
         tops = (d.read_text("top_level.txt") or "").split() or set(str(f).split("/")[0].split(".")[0] for f in d.files or [])
         for t in tops:
             if t.replace("_", "a").isalnum() and t != "__pycache__":
@@ -877,7 +884,7 @@ def show_audit(facts, cfg):
         out += ["", "## Not known"] + [f"- {x}" for x in missing]
     if uncovered:
         out += ["", "No environment supports " + ", ".join(uncovered) + ": building one needs the user's approval "
-                "(slurm-gpu-envs skill)."]
+                "(slurm_env_build)."]
     return "\n".join(out)
 
 
@@ -1039,7 +1046,7 @@ def plan_env_lines(penv, left_out, unknown, good, facts, cfg, args):
         if cand:
             out.append(f"Closest environment: {cand[0][0]}, but it lacks {some(cand[0][1])}.")
         out.append("No existing environment can be paired to cover " + ", ".join(sorted(left_out)) + ". Building one needs the "
-                   "user's approval (slurm-gpu-envs skill); offer it, don't wait for it.")
+                   f"user's approval: offer it (slurm_env_build action: plan, base: \"{main}\"), don't wait for it.")
     if not full and proj and not penv["saved"] and penv["from"] != "given":
         out.append(f"QUESTION FOR THE USER: {proj} seems to use {' + '.join(envs)} (from {penv['from']}). Is that the right "
                    "environment for it? If yes: slurm_config " + json.dumps({"env_groups": {main: envs}, "project_envs": {proj: main}}) + ".")
@@ -1075,6 +1082,207 @@ def env_warning(args, cfg):
             ("pick-env.sh will stop it there before it runs any code." if how == "pick" else
              "It would fail there: activate with pick-env.sh and a paired environment (slurm-gpu-envs skill).") +
             " slurm_plan leaves such GPU types out.")
+
+
+# ---------------------------------------------------------------- building an environment for a GPU type
+
+BUILD_DIR = f"{CLUSTER_FACTS}/env-builds"
+PKG_NAME = re.compile(r"^[A-Za-z0-9][\w.-]*(==[\w.!-]+)?$")
+
+
+def load_builds(cfg):
+    p = data_dir() / "env_builds.json"
+    return (json.loads(p.read_text()) if p.is_file() else {}).get(cfg["host"], {})
+
+
+def save_build(cfg, name, rec):
+    p = data_dir() / "env_builds.json"
+    every = json.loads(p.read_text()) if p.is_file() else {}
+    every.setdefault(cfg["host"], {})[name] = rec
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(every, indent=1))
+
+
+def torch_build_for(caps, every, facts, base):
+    """A PyTorch build known to support these capabilities, read from the environments already audited: (version, CUDA tag,
+    environment it was seen in). Prefers the one that covers the most of the cluster, then the version closest to base."""
+    ver = lambda v: tuple(int(x) for x in re.findall(r"\d+", v.split("+")[0])[:3])
+    old, res = ver((facts["envs"][base].get("torch") or "0")), []
+    for e, r in facts["envs"].items():
+        m = re.match(r"^(\d+\.\d+\.\d+)\+(cu\d+)$", r.get("torch") or "")
+        has = lambda c: env_support(e, c, facts)[0] in ("verified", "inferred")
+        if m and ver(m.group(1)) >= old and all(has(c) for c in caps):
+            res.append((-sum(has(c) for c in every), ver(m.group(1)), e, m.group(1), m.group(2)))
+    return (min(res)[3], min(res)[4], min(res)[2]) if res else None
+
+
+def t_env_build(args, cfg):
+    action = args.get("action", "plan")
+    if action == "plan":
+        return build_plan(args, cfg)
+    name = (str_list(args.get("name")) or [""])[0]
+    rec = load_builds(cfg).get(name)
+    if not rec:
+        raise ClusterError("no build plan with that name: run action: plan first and show it to the user. Planned: "
+                           + (", ".join(load_builds(cfg)) or "none"))
+    return build_create(name, rec, args, cfg) if action == "create" else build_collect(name, rec, cfg)
+
+
+def build_plan(args, cfg):
+    facts = load_facts(cfg)
+    if not facts["envs"]:
+        raise ClusterError("no environment audit yet: run slurm_env_audit first")
+    penv = project_envs(args, cfg)
+    base = (str_list(args.get("base")) or penv["envs"] or [""])[0]
+    main = facts["envs"].get(base)
+    if not main or not main.get("pkgs"):
+        raise ClusterError(f"give base: an audited environment to take the packages from. Audited: {', '.join(sorted(facts['envs']))}")
+    types = sorted({t for ts in cluster_gpu_types(cfg).values() for t in ts if gpu_cap(t, cfg, facts)})
+    cap = {t: gpu_cap(t, cfg, facts) for t in types}
+    want = args.get("gpu_types") or []
+    want = [want] if isinstance(want, str) else list(want)
+    unknown = [t for t in want if t not in cap]
+    if unknown:
+        raise ClusterError(f"GPU type {unknown[0]} isn't on the cluster or its compute capability isn't known. Known: {', '.join(types)}")
+    group = (cfg.get("env_groups") or {}).get(base) or [base]
+    target = want or [t for t in types if best_support(group, cap[t], facts)[0] == "no"]
+    if not target:
+        return f"Nothing to build: {' + '.join(group)} has no GPU type on this cluster that it is known not to support."
+    known = torch_build_for({cap[t] for t in target}, set(cap.values()), facts, base)
+    torch, cuda = str(args.get("torch") or ""), str(args.get("cuda") or "")
+    if (torch and not re.fullmatch(r"\d+\.\d+\.\d+", torch)) or (cuda and not re.fullmatch(r"cu\d{3}", cuda)):
+        raise ClusterError("torch looks like \"2.9.1\" and cuda like \"cu128\"")
+    if not torch and not cuda and known:
+        torch, cuda, seen = known
+    else:
+        cuda, seen = cuda or "cu128", None
+    # packages: what the project imports, else everything; the PyTorch family comes from the PyTorch index
+    imports = project_imports(args, cfg)
+    used = {main["mods"][m] for m in imports if m in (main.get("mods") or {})}
+    pins = "" if str(args.get("pins", "exact")) == "none" else "=="
+    ext = [k for k in main.get("ext") or [] if not used or k in used]
+    direct = {k: u for k, u in (main.get("direct") or {}).items() if not BUILD_PKGS.match(k) and (not used or k in used)}
+    pk = [k + (pins + v.split("+")[0] if pins else "") for k, v in sorted(main["pkgs"].items())
+          if not BUILD_PKGS.match(k) and k not in ext and k not in direct and k not in STDLIB and (not used or k in used)]
+    more = args.get("packages") or []
+    pk += re.split(r"[,\s]+", more.strip()) if isinstance(more, str) else [str(x) for x in more]
+    bad = [x for x in pk if not PKG_NAME.match(x)]
+    if bad:
+        raise ClusterError(f"not a package name: {bad[0]!r}")
+    family = [f"torch=={torch}" if torch else "torch"] + [k for k in ("torchvision", "torchaudio") if k in main["pkgs"]
+                                                          and (not used or k in used)]
+    name = (str_list(args.get("name")) or [f"{base}-{cuda}"])[0]
+    if "/" in name:
+        raise ClusterError("name is a new environment name, not a path")
+    found = conda_envs(cfg)
+    if name in found:
+        raise ClusterError(f"an environment named {name} already exists; slurm-kit never changes one. Pass another name.")
+    py = ".".join(main["python"].split(".")[:2])
+    steps = [f"conda create -y -n {name} python={py} pip",
+             f"python -m pip install {' '.join(family)} --index-url https://download.pytorch.org/whl/{cuda}"]
+    if pk:
+        steps.append("python -m pip install " + " ".join(shlex.quote(x) for x in pk))
+    try:
+        size = run(f"command -v timeout >/dev/null && timeout 40 du -sh {shlex.quote(main['prefix'])} 2>/dev/null | cut -f1; true", cfg).strip()
+    except ClusterError:
+        size = ""
+    save_build(cfg, name, {"base": base, "project": penv["project"], "target": {t: cap[t] for t in target}, "steps": steps, "state": "planned"})
+    covers = [t for t in types if seen and env_support(seen, cap[t], facts)[0] in ("verified", "inferred")]
+    out = [f"## Plan: new environment {name}", f"For: {', '.join(target)}" + ("" if want else f", which {' + '.join(group)} can't run on") + f". {base} is not changed.",
+           table(["", base, name], [("Python", main["python"], py), ("PyTorch", main.get("torch") or "-", f"{torch or 'latest'}+{cuda}"),
+                                    ("Packages", len(main["pkgs"]), f"{len(pk)} listed, plus what they need")]),
+           "Packages: " + ("the ones the project's code imports" if used else "every package of " + base) +
+           (", same versions" if pins else ", newest versions") + ".", "",
+           "Commands, in this order (nothing has run yet):", "```", *steps, "```"]
+    out.append(f"This PyTorch build supports {', '.join(covers)} (seen in your environment {seen})." if seen else
+               "Whether this PyTorch build supports those GPUs is checked by the audit after the build.")
+    if seen and len(covers) == len(types):
+        out.append(f"It covers every GPU type here, so {name} could also run everything alone. Keeping {base} first means finished "
+                   "results stay reproducible.")
+    if ext:
+        out.append(f"Not included: {', '.join(ext)}. They are compiled against PyTorch and must be built for the new version by hand.")
+    if direct:
+        out.append("Not included, because they weren't installed from PyPI (a package of the same name there can be something else): "
+                   + "; ".join(f"{k} from {u}" for k, u in sorted(direct.items())) + ". Install them by hand after the build.")
+    if size:
+        out.append(f"Disk: {base} uses {size}; expect about that or less.")
+    out += ["", "QUESTION FOR THE USER: show them this plan, commands included. Create it?",
+            f"If yes: slurm_env_build action: create, name: \"{name}\", user_request: their words."]
+    return "\n".join(out)
+
+
+def build_create(name, rec, args, cfg):
+    if not str(args.get("user_request") or "").strip():
+        raise ClusterError("creating an environment needs the user's approval: show them the plan, then pass user_request with their words")
+    if rec["state"] == "done":
+        raise ClusterError(f"{name} is already built")
+    exists = name in conda_envs(cfg)
+    if exists and rec["state"] == "planned":
+        raise ClusterError(f"an environment named {name} exists that this plan didn't create; slurm-kit never changes one")
+    if rec["state"] == "building" and "RKBUILD" not in build_log(name, cfg):
+        raise ClusterError(f"{name} is still building: use action: collect")
+    # a retry after a failure goes on in the environment this plan created
+    say = lambda c: f"echo {shlex.quote('+ ' + c)}\n{c}"
+    script = "\n".join(["#!/bin/bash", "set -eo pipefail", "trap 'echo \"RKBUILD failed\"' ERR", "export PYTHONNOUSERSITE=1 PIP_DISABLE_PIP_VERSION_CHECK=1",
+                        cfg.get("env_setup") or ":", 'eval "$(conda shell.bash hook)"',
+                        "echo '+ skipped: the environment exists from the last try'" if exists else say(rec["steps"][0]),
+                        f"conda activate {name}", f'[ "${{CONDA_DEFAULT_ENV##*/}}" = {name} ]',
+                        *map(say, rec["steps"][1:]), 'echo "RKBUILD ok"', ""])
+    import base64
+    b64 = base64.b64encode(script.encode()).decode()
+    d = f"{BUILD_DIR}/{name}"
+    start = f'nohup nice -n 10 bash "{d}.sh" > "{d}.log" 2>&1 < /dev/null & echo started'
+    where = "in the background on the login node"
+    if cfg.get("env_build") == "job":
+        acct = f"--account={shlex.quote(cfg['account'])} " if cfg.get("account") else ""
+        part = f"--partition={shlex.quote(args['partition'])} " if args.get("partition") else ""
+        start = (f'sbatch --parsable {acct}{part}--job-name=env-build --cpus-per-task=2 --mem=16G --time=02:00:00 '
+                 f'--output="{d}.log" "{d}.sh"')
+        where = "as a CPU job"
+    out = run(f'mkdir -p "{BUILD_DIR}" && rm -f "{d}.log" && echo {b64} | base64 -d > "{d}.sh" && {{ {start}; }}', cfg)
+    save_build(cfg, name, dict(rec, state="building"))
+    return (f"Building {name} {where}" + (f" ({out.strip()})" if cfg.get("env_build") == "job" else "") +
+            f". Log: ~/.config/slurm-kit/env-builds/{name}.log. It usually takes several minutes; then call action: collect, "
+            "which audits it and pairs it if it supports the GPUs.")
+
+
+def build_log(name, cfg):
+    return run(f'tail -n 25 "{BUILD_DIR}/{name}.log" 2>/dev/null; true', cfg)
+
+
+def build_collect(name, rec, cfg):
+    if rec["state"] == "planned":
+        return f"{name} is planned but not created."
+    log = build_log(name, cfg)
+    if "RKBUILD failed" in log:
+        save_build(cfg, name, dict(rec, state="failed"))
+        return (f"Building {name} failed:\n{log.strip()}\n\nIf versions conflict, plan again with another name and pins: \"none\", or "
+                "other torch/packages. For a network or disk problem, fix it and run action: create again to go on from there. "
+                f"{rec['base']} was not touched. Leftovers of a failed try are the user's to remove (conda env remove -n {name}).")
+    if "RKBUILD ok" not in log:
+        return f"{name} is still building. Last lines:\n" + ("\n".join(log.strip().splitlines()[-4:]) or "(nothing yet)")
+    facts, found = load_facts(cfg), conda_envs(cfg)
+    if name not in found:
+        raise ClusterError(f"the build finished, but conda doesn't list {name}")
+    store_audit(facts, name, dict(audit_env(name, found[name], cfg), audited=int(time.time())))
+    save_facts(cfg, facts)
+    save_build(cfg, name, dict(rec, state="done"))
+    note = push_facts(cfg)
+    states = {t: env_support(name, c, facts) for t, c in rec["target"].items()}
+    ok = [t for t, (st, _w) in states.items() if st in ("verified", "inferred")]
+    if not ok:
+        return f"{name} is built, but the audit doesn't confirm it for {', '.join(states)}, so it was not paired: " + \
+            "; ".join(sorted({w for _s, w in states.values()})) + "." + note
+    group = list((cfg.get("env_groups") or {}).get(rec["base"]) or [rec["base"]])
+    new = {"env_groups": {rec["base"]: group + ([] if name in group else [name])}}
+    if rec.get("project"):
+        new["project_envs"] = {rec["project"]: (cfg.get("project_envs") or {}).get(rec["project"], rec["base"])}
+    t_config(new, cfg)
+    rest = [t for t in states if t not in ok]
+    return (f"{name} is built and audited (PyTorch {facts['envs'][name].get('torch')}). It supports {', '.join(ok)} (inferred until a "
+            f"job completes there)" + (f", but not {', '.join(rest)}" if rest else "") +
+            f". Paired: {' + '.join(new['env_groups'][rec['base']])}. Plan again: the batch script needs the new activate line, and "
+            "a smoke test on the new GPU type is worth it." + note)
 
 
 def norm_args(args):
@@ -3457,6 +3665,8 @@ TOOLS = {
                                    "preferred one first, e.g. {\"main\": [\"main\", \"main-cu128\"]}; merged"},
                        project_envs={"type": "object", "description": "the environment group each project uses, by "
                                      "project folder name, e.g. {\"vision\": \"main\"}; merged"},
+                       env_build={"type": "string", "enum": ["login", "job"], "description": "where slurm_env_build "
+                                  "runs conda and pip: on the login node (default) or in a CPU job"},
                        env_declined={"type": "array", "items": {"type": "string"}, "description": "pairs the user "
                                      "declined, as \"main+other\", so they aren't suggested again; merged"},
                        launcher_model={"type": "string", "enum": list(AGENT_MODELS), "description": "model for the "
@@ -3543,6 +3753,22 @@ TOOLS = {
                         "environment; writes one small facts file in the user's cluster home for pick-env.sh.",
                         S(action={"type": "string", "enum": ["run", "show"]},
                           envs={"type": "array", "items": {"type": "string"}})),
+    "slurm_env_build": (t_env_build, "Build a new conda environment for GPU types the project's environment can't run on. "
+                        "plan shows the packages and exact commands and changes nothing; create runs them, only with "
+                        "user_request: the user's own words approving that plan; collect checks the build, audits the new "
+                        "environment and pairs it if it supports the GPUs. Never changes an existing environment.",
+                        {**S(action={"type": "string", "enum": ["plan", "create", "collect"]},
+                             base={"type": "string", "description": "environment to take the packages from (default: the project's)"},
+                             name={"type": "string", "description": "name of the new environment"},
+                             gpu_types={"type": "array", "items": {"type": "string"}, "description": "default: every type the project's environments can't run on"},
+                             remote_dir={"type": "string", "description": "project folder on the cluster: only packages its code imports are installed"},
+                             script={"type": "string"}, torch={"type": "string", "description": "e.g. 2.9.1 (default: a build already seen to support those GPUs)"},
+                             cuda={"type": "string", "description": "e.g. cu128"},
+                             packages={"type": "array", "items": {"type": "string"}, "description": "extra packages, e.g. einops or timm==1.0.9"},
+                             pins={"type": "string", "enum": ["exact", "none"], "description": "same versions as base (default) or newest"},
+                             partition={"type": "string", "description": "CPU partition when env_build is job"},
+                             user_request={"type": "string", "description": "the user's words approving the plan; required for create"}),
+                         "required": ["action"]}),
     "slurm_env_probe": (t_env_probe, "Optional check on real GPUs (slurm_env_audit needs no job). Find which conda environment works on which GPU type: action submit sends one tiny "
                         "job per GPU type that tests each environment (torch version, CUDA build, arch list, a CUDA op); "
                         "collect reads the results into a saved matrix; show prints it.",

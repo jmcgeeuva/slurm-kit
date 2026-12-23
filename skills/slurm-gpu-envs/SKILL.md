@@ -52,8 +52,9 @@ If runs will be compared with each other, keep them in one environment: `slurm_p
 
 `slurm_plan` leaves the type out, says why, and brings it back once an environment supports it. Offer to build one; don't block the launch on it:
 
-1. Show the plan: the new name, Python, PyTorch and CUDA versions, packages (`pip freeze` of the main environment, minus PyTorch and `nvidia-*`), which of them need compiling, and the exact commands. If one new environment would cover every GPU type, offer that too.
-2. Create it only after the user says yes, under a new name. Never change an existing environment.
-3. Run `slurm_env_audit envs: ["<new name>"]`, then add it to the group. If the audit shows it doesn't cover the GPU, say so and don't pair it.
+1. `slurm_env_build action: plan` (with `base`, and `remote_dir` so only packages the project imports are installed). It changes nothing. Show the user the whole plan: PyTorch build, packages, exact commands, what isn't included. If it says one new environment would cover every GPU type, mention that choice too.
+2. Only after they say yes: `action: create` with `user_request` (their words). It builds under a new name in the background and never changes an existing environment.
+3. After several minutes, `action: collect`. It audits the new environment and pairs it if it supports the GPUs. If the build failed, it shows the end of the log; `action: create` goes on from where it stopped.
+4. Install what the plan listed as not included (packages compiled against PyTorch, or installed from git) only with the user's approval, then audit again. Smoke-test on the new GPU type before a long run.
 
 `gpu_choices: "allow"` for a job name undoes a block and stops the "keeps failing" question. It never sends a job to a GPU its environments are known not to support.

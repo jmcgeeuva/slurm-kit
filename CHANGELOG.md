@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.18.0] - 2026-12-23
+### Added
+- `slurm_env_build`: builds a conda environment for GPU types the project's environment can't run on. `plan` shows the packages and exact commands and changes nothing. `create` runs them only with your approval, under a new name. `collect` audits the result and pairs it if it supports the GPUs. It takes only the packages your project imports, prefers a PyTorch build already seen to support those GPUs in one of your environments, and names what it leaves out (packages compiled against PyTorch, or installed from git or a URL). Existing environments are never changed.
+- `env_build: "job"` builds in a CPU job, for sites that don't allow installs on login nodes.
+
 ## [0.17.0] - 2026-12-23
 ### Added
 - `slurm_env_audit`: which conda environment supports which GPU type, from the GPU architectures its PyTorch was compiled for. It runs on the login node, submits no job and changes no environment. Results are "inferred" until a job completes on that GPU, then "verified". The only setup is `env_setup`.

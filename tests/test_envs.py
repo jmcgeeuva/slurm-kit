@@ -3,7 +3,7 @@
 
 Runs against the fake Slurm in tests/fakeslurm and fake conda environments; needs bash and nothing else.
 """
-import json, os, shutil, subprocess, sys, tempfile, unittest
+import json, os, shutil, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -17,14 +17,19 @@ import slurm_mcp as mcp  # noqa: E402
 
 OLD = "sm_50 sm_60 sm_70 sm_75 sm_80 sm_86 sm_90"
 NEW = "sm_75 sm_80 sm_86 sm_90 sm_100 sm_120"
-CONDA = '''#!/bin/bash
-if [ "$1" = info ]; then cat "$FAKE_CONDA/info.json"
-elif [ "$1" = shell.bash ]; then echo 'conda() { local x=$UNSET_BY_CONDA; [ -d "$FAKE_CONDA/envs/$2" ] || return 1; export CONDA_DEFAULT_ENV=$2 PATH="$FAKE_CONDA/envs/$2/bin:$PATH"; }'
+CONDA = r'''#!/bin/bash
+if [ "$1" = create ]; then
+  [ -f "$FAKE_CONDA/create_fails" ] && { echo "CondaHTTPError"; exit 1; }
+  cp -R "$FAKE_CONDA/template" "$FAKE_CONDA/envs/$4"; echo "$*" >> "$FAKE_CONDA/calls"
+  sed -i.bak "s#\"envs\": \[#&\"$FAKE_CONDA/envs/$4\", #" "$FAKE_CONDA/info.json"
+elif [ "$1" = info ]; then cat "$FAKE_CONDA/info.json"
+elif [ "$1" = shell.bash ]; then echo 'conda() { local x=$UNSET_BY_CONDA; [ "$1" = activate ] || { command conda "$@"; return; }; [ -d "$FAKE_CONDA/envs/$2" ] || return 1; export CONDA_DEFAULT_ENV=$2 PATH="$FAKE_CONDA/envs/$2/bin:$PATH"; }'
 fi
 '''
 # a fake environment's Python: answers the audit from audit.json, and pick-env.sh's live check from its architectures
 PYTHON = '''#!/bin/bash
 D="$(cd "$(dirname "$0")/.." && pwd)"
+[ "$1 $2" = "-m pip" ] && { echo "$*" >> "$FAKE_CONDA/calls"; [ -f "$FAKE_CONDA/pip_fails" ] && { echo "ERROR: no matching distribution"; exit 1; }; exit 0; }
 case "$2" in
   *RKAUDIT*) [ -f "$D/audit.json" ] && echo "RKAUDIT $(cat "$D/audit.json")" ;;
   *) cat "$D/arches" ;;
@@ -276,6 +281,96 @@ class Plan(Case):
         for bad in ("x;rm", "$(id)", "-n"):
             with self.assertRaises(mcp.ClusterError):
                 self.call("config", env_groups={"g": [bad]})
+
+
+class Build(Case):
+    def setUp(self):
+        super().setUp()
+        self.env("template", NEW, {"torch": "2.9.1+cu128"})
+        (self.d / "conda" / "envs" / "template").rename(self.d / "conda" / "template")
+        shutil.rmtree(self.d / "conda" / "envs" / "main-new")
+        self.env("main", OLD, {"numpy": "1.26", "timm": "1.0", "torch": "2.5.1", "torchvision": "0.20", "flash-attn": "2.6", "clip": "1.0"},
+                 ext=["flash-attn"], direct={"clip": "git+https://github.com/x/CLIP@abc"})
+        self.env("other", NEW, {"torch": "2.9.1+cu128"}, python="3.10.1")
+        self.call("env_audit")
+
+    def build(self, action, **args):
+        return self.call("env_build", action=action, **args)
+
+    def finish(self, name="main-cu128"):
+        for _ in range(100):
+            out = self.build("collect", name=name)
+            if "still building" not in out:
+                return out
+            time.sleep(0.1)
+        self.fail(out)
+
+    def test_plan_changes_nothing_and_names_the_commands(self):
+        out = self.build("plan", script="train.sbatch", remote_dir=str(self.proj))
+        self.assertIn("For: b200", out)
+        self.assertIn("conda create -y -n main-cu128 python=3.11 pip", out)
+        self.assertIn("pip install torch==2.9.1 torchvision --index-url https://download.pytorch.org/whl/cu128", out)
+        self.assertIn("numpy==1.26 timm==1.0", out)
+        self.assertIn("Not included: flash-attn", out)
+        self.assertIn("clip from git+https://github.com/x/CLIP@abc", out)
+        self.assertNotIn("clip==", out)
+        self.assertFalse((self.d / "conda" / "calls").exists())
+
+    def test_create_needs_a_plan_and_approval(self):
+        with self.assertRaisesRegex(mcp.ClusterError, "plan first"):
+            self.build("create", name="main-cu128", user_request="yes")
+        self.build("plan", base="main")
+        with self.assertRaisesRegex(mcp.ClusterError, "approval"):
+            self.build("create", name="main-cu128")
+        self.assertFalse((self.d / "conda" / "calls").exists())
+
+    def test_build_audit_pair(self):
+        before = (self.d / "conda" / "envs" / "main" / "audit.json").read_text()
+        self.build("plan", script="train.sbatch", remote_dir=str(self.proj))
+        self.build("create", name="main-cu128", user_request="yes")
+        self.assertIn("Paired: main + main-cu128", self.finish())
+        self.assertEqual(mcp.load_config()["project_envs"], {"vision": "main"})
+        out = self.plan()
+        self.assertIn("source scripts/pick-env.sh main main-cu128", out)
+        self.assertIn("b200", out.split("slurm_submit arguments:")[1].splitlines()[0])
+        self.assertIn("main-cu128\t" + NEW, self.tsv())
+        self.assertEqual(before, (self.d / "conda" / "envs" / "main" / "audit.json").read_text())
+        with self.assertRaisesRegex(mcp.ClusterError, "already"):
+            self.build("create", name="main-cu128", user_request="again")
+        with self.assertRaisesRegex(mcp.ClusterError, "already exists"):
+            self.build("plan", base="main", name="main-cu128", gpu_types=["b200"])
+
+    def test_failure_is_reported_then_resumed(self):
+        (self.d / "conda" / "pip_fails").touch()
+        self.build("plan", base="main")
+        self.build("create", name="main-cu128", user_request="yes")
+        out = self.finish()
+        self.assertIn("failed", out)
+        self.assertIn("no matching distribution", out)
+        self.assertNotIn("env_groups", mcp.load_config())
+        (self.d / "conda" / "pip_fails").unlink()
+        self.build("create", name="main-cu128", user_request="yes, retry")
+        self.assertIn("Paired", self.finish())
+        self.assertEqual((self.d / "conda" / "calls").read_text().count("create"), 1)
+
+    def test_not_paired_when_the_audit_disagrees(self):
+        t = self.d / "conda" / "template" / "audit.json"
+        t.write_text(json.dumps({**json.loads(t.read_text()), "arches": OLD.split()}))
+        self.build("plan", base="main")
+        self.build("create", name="main-cu128", user_request="yes")
+        self.assertIn("not paired", self.finish())
+        self.assertNotIn("env_groups", mcp.load_config())
+
+    def test_never_touches_an_environment_it_did_not_create(self):
+        self.build("plan", base="main")
+        self.env("main-cu128", NEW, {"torch": "2.9.1"})
+        with self.assertRaisesRegex(mcp.ClusterError, "never changes"):
+            self.build("create", name="main-cu128", user_request="yes")
+
+    def test_rejects_shell_in_names(self):
+        for bad in ({"name": "x;id"}, {"packages": ["a$(id)"]}, {"torch": "2;id"}, {"cuda": "cu1 x"}):
+            with self.assertRaises(mcp.ClusterError):
+                self.build("plan", base="main", **bad)
 
 
 class PickEnv(Case):

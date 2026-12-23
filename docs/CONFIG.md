@@ -41,6 +41,7 @@ With no file at all, the server runs the built-in **demo cluster**. Files the to
 | `gpu_cap` | `{}` | NVIDIA compute capability for gres type names the built-in table doesn't know. One reported by a real job is used automatically. | `{"mygpu": "9.0"}` |
 | `env_groups` | `{}` | Conda environments you approved as interchangeable, preferred one first. slurm-kit suggests pairs and asks once. | `{"torch25": ["torch25", "torch211-cu128"]}` |
 | `project_envs` | `{}` | Which group each project uses, by project folder name. | `{"vision": "torch25"}` |
+| `env_build` | `"login"` | Where a new environment is built: on the login node in the background, or `"job"` for a CPU job, if your site doesn't allow installs on login nodes. | `"job"` |
 | `env_declined` | `[]` | Pairs you said no to, so they aren't suggested again. | `["torch25+old-env"]` |
 | `envs` | `[]` | Conda environments the optional probe tests on each GPU type. The audit finds environments by itself. | `["torch25", "torch211-cu128"]` |
 
@@ -81,6 +82,8 @@ On clusters with mixed GPU generations, one conda environment often fails on the
    ```
 
 A GPU type that none of the project's environments supports is left out of the request, with the reason, and comes back once an environment supports it. A type whose support can't be determined stays in. Results are "inferred" from the compiled architectures until a job completes there, and then "verified".
+
+If no environment supports a GPU type, ask "build an environment so I can use the B200s". You see the packages and the exact commands first, and nothing is created until you say yes. The new environment is then audited and paired on its own. Existing environments are never changed.
 
 What is stored: `env_facts.json` next to the config (per cluster), and on the cluster `~/.config/slurm-kit/env-facts.tsv` (what each environment supports) and `env-runs/` (one line per environment and GPU, written by `pick-env.sh`).
 
