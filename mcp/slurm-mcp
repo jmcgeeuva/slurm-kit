@@ -1239,7 +1239,7 @@ def build_create(name, rec, args, cfg):
         start = (f'sbatch --parsable {acct}{part}--job-name=env-build --cpus-per-task=2 --mem=16G --time=02:00:00 '
                  f'--output="{d}.log" "{d}.sh"')
         where = "as a CPU job"
-    out = run(f'mkdir -p "{BUILD_DIR}" && rm -f "{d}.log" && echo {b64} | base64 -d > "{d}.sh" && {{ {start}; }}', cfg)
+    out = run(f'mkdir -p "{BUILD_DIR}" && : > "{d}.log" && echo {b64} | base64 -d > "{d}.sh" && {{ {start}; }}', cfg)
     save_build(cfg, name, dict(rec, state="building"))
     return (f"Building {name} {where}" + (f" ({out.strip()})" if cfg.get("env_build") == "job" else "") +
             f". Log: ~/.config/slurm-kit/env-builds/{name}.log. It usually takes several minutes; then call action: collect, "
