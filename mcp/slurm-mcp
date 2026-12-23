@@ -26,7 +26,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "0.16.3"
+VERSION = "0.17.0"
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 HIGH, LOW = 0, 500000
 JOBID = re.compile(r"^\d+(?:_\d+)?$")
@@ -221,7 +221,29 @@ demo users
 """
 
 
+DEMO_ENVS = {
+    "main": {"python": "3.11.9", "torch": "2.5.1+cu121", "cuda": "12.1", "ext": [],
+             "arches": ["sm_70", "sm_75", "sm_80", "sm_86", "sm_90"],
+             "pkgs": {"torch": "2.5.1+cu121", "numpy": "1.26.4", "timm": "1.0.9"}},
+    "main-cu128": {"python": "3.11.9", "torch": "2.11.0+cu128", "cuda": "12.8", "ext": [],
+                   "arches": ["sm_75", "sm_80", "sm_86", "sm_90", "sm_100", "sm_120"],
+                   "pkgs": {"torch": "2.11.0+cu128", "numpy": "2.1.0", "timm": "1.0.9"}},
+}
+
+
 def demo(cmd):
+    if "conda info --json" in cmd:
+        return json.dumps({"root_prefix": "/home/demo/miniforge3",
+                           "envs": [f"/home/demo/miniforge3/envs/{e}" for e in DEMO_ENVS]})
+    if "RKAUDIT" in cmd:
+        name = re.search(r"envs/([\w-]+)/bin/python", cmd).group(1)
+        return "RKPRINT demo\nRKAUDIT " + json.dumps(DEMO_ENVS[name]) + "\n"
+    if "echo RKPRINT" in cmd:
+        return "".join(f"RKPRINT {i} demo\n" for i in re.findall(r"echo RKPRINT (\d+)", cmd))
+    if "env-facts.tsv" in cmd or "env-runs/" in cmd:
+        return ""
+    if "head -c 20000" in cmd:
+        return "#!/bin/bash\nconda activate main\npython train.py\n"
     if cmd.startswith("date +%Y-%m-%dT%H:%M:%S; squeue"):
         rows = [f"{r[0]}|{DEMO_NICE.get(r[0], r[1])}|{r[2]}|{r[3]}|{r[4]}|{r[5]}|{r[6]}|{r[7]}|"
                 f"{'gres/gpu:a100:4' if r[0] == '41001' else 'gres/gpu:b200:1' if r[0] == '41010' else 'gres/gpu:a100:4'}|"
@@ -343,7 +365,8 @@ AGENT_MODELS = ("haiku", "sonnet", "opus", "inherit")  # model for the plugin's 
 def t_config(args, cfg):
     keys = ("host", "account", "out_root", "workdir", "gpu_scout", "env_setup", "envs", "scout_min_pending", "gpu_mem",
             "launch_partitions", "gpu_idle_hours", "launcher_model", "triage_model", "raw_sbatch", "raw_scancel", "max_fast_failures", "gpu_choices", "auto_retry",
-            "watch_auto_stop", "watch_recheck_minutes", "watch_max_pause_hours", "relaunch_on_node_oom", "safe_mode")
+            "watch_auto_stop", "watch_recheck_minutes", "watch_max_pause_hours", "relaunch_on_node_oom", "safe_mode",
+            "gpu_cap", "env_groups", "project_envs", "env_declined")
     changes = {k: v for k, v in args.items() if k in keys and v not in (None, "")}
     for k in ("watch_auto_stop", "relaunch_on_node_oom", "safe_mode", "auto_retry"):
         if k in changes and not isinstance(changes[k], bool):
@@ -370,6 +393,7 @@ def t_config(args, cfg):
                     raise ClusterError("gpu_choices values must be block or allow")
                 merged.setdefault(job, {})[t.lower()] = v
         changes["gpu_choices"] = merged
+    merge_env_settings(changes, cfg)
     if "max_fast_failures" in changes:
         changes["max_fast_failures"] = max(0, int(changes["max_fast_failures"]))
     if changes:
@@ -456,21 +480,6 @@ def script_job_name(args, cfg, rdir):
     return out.strip() or args["script"].rstrip("/").split("/")[-1]
 
 
-def env_warning(args, cfg):
-    """Warn when the job could land on a GPU type where no probed environment works. Never excludes nodes."""
-    matrix = load_matrix()
-    if not matrix:
-        return ""
-    m = GPU_RX.search(str(args.get("gres", "")))
-    types = [m.group(1)] if m and m.group(1) else list(matrix)
-    bad = [t for t in types if t in matrix and not any(e.get("ok") for e in matrix[t].get("envs", {}).values())]
-    if not bad:
-        return ""
-    return ("\nWarning: no probed environment runs on " + ", ".join(bad) +
-            ". If the job lands there it will fail. Build or fix an environment for that GPU "
-            "(see the slurm-gpu-envs skill) and let the launcher pick it; this tool never excludes nodes.")
-
-
 def scout_hint(cfg):
     if cfg.get("gpu_scout") != "auto":
         return ""
@@ -484,6 +493,528 @@ def scout_hint(cfg):
         return ""
     return (f"\nGPU scout (auto): {len(waiting)} of your jobs are waiting on Priority/Resources/caps. "
             "Call slurm_availability to look for a partition or GPU type that would start sooner.")
+
+
+# ---------------------------------------------------------------- environments: which one supports which GPU
+
+# Compute capability by Slurm gres type name. Override or extend with "gpu_cap" in the config; a capability that a
+# real job or probe reported beats this table.
+GPU_CAP = {"p100": "6.0", "v100": "7.0", "t4": "7.5", "rtx2080": "7.5", "rtx2080ti": "7.5", "a100": "8.0", "a30": "8.0",
+           "a40": "8.6", "a6000": "8.6", "rtxa6000": "8.6", "a10": "8.6", "a10g": "8.6", "rtx3090": "8.6",
+           "l4": "8.9", "l40": "8.9", "l40s": "8.9", "rtx6000ada": "8.9", "rtx4090": "8.9", "h100": "9.0", "h200": "9.0",
+           "gh200": "9.0", "b200": "10.0", "rtxpro6000": "12.0"}
+NO_KERNEL = r"no kernel image is available|not compatible with the current PyTorch|named symbol not found"
+ENV_NAME = re.compile(r"^[A-Za-z0-9_~/][\w.+/-]*$")
+CLUSTER_FACTS = "$HOME/.config/slurm-kit"  # on the cluster: env-facts.tsv (read by pick-env.sh), env-runs/ (its records)
+# packages that come with a PyTorch/CUDA build, so they differ between environments made for different GPUs
+BUILD_PKGS = re.compile(r"^(torch|torchvision|torchaudio|triton|pip|setuptools|wheel|nvidia-.*|cuda-.*|cupy.*)$")
+
+
+def gpu_key(t):
+    return re.sub(r"[^a-z0-9]", "", (t or "").lower().replace("nvidia", ""))
+
+
+def gpu_cap(gtype, cfg, facts=None, feats=()):
+    """Compute capability of a gres type ("8.6"), or None when it isn't known. A GPU slice (MIG) takes the
+    capability of the GPU named in its node's features."""
+    over = {gpu_key(k): str(v) for k, v in (cfg.get("gpu_cap") or {}).items()}
+    seen = {gpu_key(k): v for k, v in ((facts or {}).get("caps") or {}).items()}
+    for name in [gtype] + (list(feats) if MIG.match(gtype or "") else []):
+        k = gpu_key(name)
+        for known in (over, seen, GPU_CAP):
+            if k in known:
+                return known[k]
+        for base in sorted(GPU_CAP, key=len, reverse=True):  # variants: tesla_v100, a100_80gb, h100_nvl
+            if re.fullmatch(r"(?:tesla|geforce|quadro)?" + base + r"(?:nvl|sxm\d?|pcie|\d\d\d?gb|40|80)*", k):
+                return GPU_CAP[base]
+    return None
+
+
+def cap_pair(cap):
+    m = re.match(r"^(\d+)\.(\d)$", str(cap or ""))
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def env_support(env, cap, facts):
+    """(state, reason) for one environment on one compute capability.
+    verified: a job or probe ran there. inferred: PyTorch has compiled kernels for it (same major version, same or
+    lower minor). no: it has none, or a job failed for that reason. unknown: can't tell; that includes PTX-only support,
+    because the CUDA libraries in the environment may still lack kernels for that GPU."""
+    ev = (facts["evidence"].get(env) or {}).get(str(cap))
+    if ev:
+        return ("verified", f"job {ev['job']} ran there") if ev["ok"] else \
+            ("no", f"{env}: job {ev['job']} failed there (no kernels for this GPU)")
+    want, rec = cap_pair(cap), facts["envs"].get(env)
+    if not want:
+        return "unknown", "the GPU's compute capability isn't known (set gpu_cap)"
+    if not rec:
+        return "unknown", f"{env} hasn't been audited (slurm_env_audit)"
+    sm = [(int(a), int(b), arch) for a, b, arch in (m.groups() for m in
+          (re.match(r"^sm_(\d+)(\d)(a?)$", x) for x in rec.get("arches") or []) if m)]
+    if not sm:
+        return "unknown", f"{env}: " + (rec.get("error") or ("PyTorch reports no GPU architectures" if rec.get("torch")
+                                                               else "no PyTorch to read architectures from"))
+    if any(a == want[0] and (b == want[1] if arch else b <= want[1]) for a, b, arch in sm):
+        return "inferred", f"{env} has kernels for it" + (", but also compiled extensions (" + ", ".join(rec["ext"][:3]) +
+                                                          "): smoke-test it" if rec.get("ext") else "")
+    if any(int(m.group(1)) <= want[0] * 10 + want[1] for m in
+           (re.match(r"^compute_(\d+)$", x) for x in rec.get("arches") or []) if m):
+        return "unknown", f"{env} has only forward-compatible (PTX) code for it, which its CUDA libraries may not support"
+    top = max(sm)
+    return "no", f"{env} supports up to sm_{top[0]}{top[1]}"
+
+
+def best_support(envs, cap, facts):
+    """The best state among a project's environments, with the reason."""
+    if not envs:
+        return "unknown", "the project's environments aren't known"
+    res = [env_support(e, cap, facts) for e in envs]
+    for state in ("verified", "inferred", "unknown"):
+        for st, why in res:
+            if st == state:
+                return st, why
+    return "no", "; ".join(why for _st, why in res)
+
+
+# ---- the facts: kept next to the config, per cluster, with a small copy on the cluster for pick-env.sh
+
+def load_facts(cfg):
+    p = data_dir() / "env_facts.json"
+    every = json.loads(p.read_text()) if p.is_file() else {}
+    facts = {"envs": {}, "evidence": {}, "caps": {}, "pushed": "", **every.get(cfg["host"], {})}
+    if cfg["host"] not in every and cfg["host"] != "demo":
+        import_matrix(facts, load_matrix())  # probe results from before 0.17
+    return facts
+
+
+def save_facts(cfg, facts):
+    p = data_dir() / "env_facts.json"
+    every = json.loads(p.read_text()) if p.is_file() else {}
+    every[cfg["host"]] = facts
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(every, indent=1))
+
+
+def add_evidence(facts, env, cap, ok, job):
+    if cap_pair(cap):
+        facts["evidence"].setdefault(env, {})[str(cap)] = {"ok": bool(ok), "job": str(job)}
+
+
+def import_matrix(facts, matrix):
+    for t, v in matrix.items():
+        cap = v.get("compute_cap")
+        if not cap_pair(cap):
+            continue
+        facts["caps"][t] = cap
+        for env, r in (v.get("envs") or {}).items():
+            # other errors (conda activate failed, python crashed) say nothing about the GPU
+            if r.get("ok") or re.search(NO_KERNEL, r.get("error", ""), re.I):
+                add_evidence(facts, env, cap, r.get("ok"), v.get("job", "probe"))
+
+
+def facts_tsv(facts):
+    rows = ["# slurm-kit: written by slurm_env_audit, read by pick-env.sh. env, GPU architectures, results of real jobs"]
+    for env in sorted(set(facts["envs"]) | set(facts["evidence"])):
+        ev = " ".join(f"{cap}={'ok' if e['ok'] else 'no'}" for cap, e in sorted((facts["evidence"].get(env) or {}).items()))
+        rows.append("\t".join([env, " ".join((facts["envs"].get(env) or {}).get("arches") or []) or "-", ev or "-"]))
+    return "\n".join(rows) + "\n"
+
+
+def push_facts(cfg):
+    """Copy the facts to the cluster if they changed. Never fails a submission: returns a note instead."""
+    facts = load_facts(cfg)
+    text = facts_tsv(facts)
+    if text == facts["pushed"] or not (facts["envs"] or facts["evidence"]):
+        return ""
+    import base64
+    b64 = base64.b64encode(text.encode()).decode()
+    try:
+        run(f'mkdir -p "{CLUSTER_FACTS}" && echo {b64} | base64 -d > "{CLUSTER_FACTS}/env-facts.tsv.$$" && '
+            f'mv -f "{CLUSTER_FACTS}/env-facts.tsv.$$" "{CLUSTER_FACTS}/env-facts.tsv"', cfg)
+    except ClusterError as e:
+        return f"\nNote: couldn't update the environment facts on the cluster ({str(e)[:120]}); pick-env.sh checks live instead."
+    facts["pushed"] = text
+    save_facts(cfg, facts)
+    return ""
+
+
+# ---- audit: what each environment supports, read on the login node with the environment's own Python
+
+AUDIT_PY = r'''
+import json, sys, time
+r = {"python": "%d.%d.%d" % sys.version_info[:3], "time": int(time.time()), "pkgs": {}, "ext": []}
+try:
+    from importlib import metadata as md
+except ImportError:
+    md = None
+for d in (md.distributions() if md else ()):
+    try:
+        n = (d.metadata["Name"] or "").lower().replace("_", "-")
+        if not n:
+            continue
+        r["pkgs"][n] = d.version
+        needs = [q for q in (d.requires or []) if q.lower().startswith("torch") and not q[5:6].isalpha()]
+        if needs and n not in ("torchvision", "torchaudio") and any(str(f).endswith(".so") for f in (d.files or [])):
+            r["ext"].append(n)
+    except Exception:
+        pass
+try:
+    import torch
+    r["torch"], r["cuda"] = str(torch.__version__), torch.version.cuda
+    try:
+        a = torch._C._cuda_getArchFlags()  # get_arch_list() can be empty on a machine without a GPU
+    except Exception:
+        a = None
+    r["arches"] = a.split() if a else list(torch.cuda.get_arch_list())
+except Exception as e:
+    if "torch" in r["pkgs"]:
+        r["error"] = ("PyTorch did not import: %s" % e)[:200]
+print("RKAUDIT " + json.dumps(r))
+'''
+FINGERPRINT = "LC_ALL=C ls -ldn {p}/conda-meta/history {p}/lib/python3*/site-packages 2>/dev/null | cksum"
+
+
+def env_setup_cmd(cfg):
+    return f"{{ {cfg['env_setup']} ; }} >/dev/null 2>&1; " if cfg.get("env_setup") else ""
+
+
+def conda_envs(cfg):
+    """{name: prefix} of the user's conda environments."""
+    out = run(env_setup_cmd(cfg) + "conda info --json 2>/dev/null || echo NOCONDA", cfg, timeout=90)
+    try:
+        info = json.loads(out[out.index("{"):out.rindex("}") + 1])
+    except ValueError:
+        raise ClusterError("conda isn't available in a non-interactive shell on the cluster. Set env_setup with slurm_config "
+                           "to the line that makes `conda activate` work there, e.g. \"module load miniforge\".")
+    res, root = {}, info.get("root_prefix") or ""
+    for prefix in info.get("envs") or []:
+        name = "base" if prefix == root else prefix.rsplit("/", 1)[-1] if "/envs/" in prefix else prefix
+        res[prefix if name in res else name] = prefix
+    return res
+
+
+def audit_env(name, prefix, cfg):
+    q = shlex.quote(prefix)
+    py = f"{q}/bin/python -c {shlex.quote(AUDIT_PY)}"
+    out = run("cd / && export OMP_NUM_THREADS=1 CUDA_VISIBLE_DEVICES=; echo RKPRINT $(" + FINGERPRINT.format(p=q) + "); "
+              f"if [ ! -x {q}/bin/python ]; then echo RKNOPY; elif command -v timeout >/dev/null 2>&1; then "
+              f"timeout 80 {py} 2>/dev/null; else {py} 2>/dev/null; fi; true", cfg, timeout=100)
+    rec = {"prefix": prefix}
+    m = re.search(r"^RKAUDIT (\{.*\})$", out, re.M)
+    if m:
+        rec.update(json.loads(m.group(1)))
+    else:
+        rec["error"] = "no Python in this environment" if "RKNOPY" in out else "its Python crashed or took too long"
+    fp = re.search(r"^RKPRINT (.+)$", out, re.M)
+    rec["fingerprint"] = fp.group(1).strip() if fp else ""
+    return rec
+
+
+def store_audit(facts, name, rec):
+    old = facts["envs"].get(name)
+    # after a change, earlier job results no longer describe this environment
+    changed = bool(old and old.get("fingerprint") != rec["fingerprint"])
+    rec["since"] = rec.get("time", int(time.time())) if changed else (old or {}).get("since", 0)
+    if changed:
+        facts["evidence"].pop(name, None)
+    facts["envs"][name] = rec
+
+
+def refresh_facts(cfg, envs=()):
+    """Facts, brought up to date with one read: re-audits those of envs that changed since the audit, and turns finished
+    jobs recorded by pick-env.sh into evidence. Falls back to the saved facts when the cluster doesn't answer."""
+    facts = load_facts(cfg)
+    if not facts["envs"] and not facts["evidence"]:
+        return facts
+    before = json.dumps(facts, sort_keys=True)
+    names = [n for n in envs if n in facts["envs"]]
+    cmd = "; ".join([f"echo RKPRINT {i} $(" + FINGERPRINT.format(p=shlex.quote(facts["envs"][n]["prefix"])) + ")"
+                     for i, n in enumerate(names)] + [f'cat "{CLUSTER_FACTS}"/env-runs/* 2>/dev/null; true'])
+    try:
+        out = run(cmd, cfg)
+        for i, fp in re.findall(r"^RKPRINT (\d+) (.+)$", out, re.M):
+            n = names[int(i)]
+            if fp.strip() != facts["envs"][n].get("fingerprint"):
+                store_audit(facts, n, audit_env(n, facts["envs"][n]["prefix"], cfg))
+        runs = [m.groups() for m in re.finditer(r"^(\d+)\|(\d+)\|([^|]+)\|(\d+\.\d)\|", out, re.M)]
+        todo = {job: (env, cap) for t, job, env, cap in runs
+                if int(t) >= (facts["envs"].get(env) or {}).get("since", 0)
+                and (facts["evidence"].get(env, {}).get(cap) or {}).get("job") != job}
+        if todo:
+            for line in run(f"sacct -X -n -P -j {','.join(todo)} -o JobIDRaw,State,AllocTRES", cfg).splitlines():
+                f = line.split("|")
+                if len(f) < 3 or f[0] not in todo or f[1] != "COMPLETED":
+                    continue
+                env, cap = todo[f[0]]
+                add_evidence(facts, env, cap, True, f[0])
+                g = re.search(r"gres/gpu:([\w.-]+)=", f[2])
+                if g and not MIG.match(g.group(1)):
+                    facts["caps"][g.group(1)] = cap
+    except ClusterError:
+        pass
+    if json.dumps(facts, sort_keys=True) != before:
+        save_facts(cfg, facts)
+    return facts
+
+
+def note_failure(cfg, line, job):
+    """A job failed with "no kernel image": record it against the environment pick-env.sh chose there."""
+    m = re.search(r"\(sm_(\d+)(\d)\).* -> conda env (\S+) .*\bat (\d+)$", line.strip())
+    if not m:
+        return
+    facts, env, cap = load_facts(cfg), m.group(3), f"{m.group(1)}.{m.group(2)}"
+    if int(m.group(4)) >= (facts["envs"].get(env) or {}).get("since", 0):
+        add_evidence(facts, env, cap, False, job)
+        save_facts(cfg, facts)
+
+
+def t_env_audit(args, cfg):
+    facts = load_facts(cfg)
+    if args.get("action", "run") == "show":
+        return show_audit(facts, cfg)
+    found = conda_envs(cfg)
+    want = str_list(args.get("envs"))
+    missing = [e for e in want if e not in found]
+    if missing:
+        raise ClusterError(f"no conda environment named {', '.join(missing)}. Found: {', '.join(found)}")
+    for gone in [n for n in facts["envs"] if n not in found]:
+        facts["envs"].pop(gone)
+        facts["evidence"].pop(gone, None)
+    # already audited ones last, so a second call finishes what the first had no time for
+    todo = sorted(want or found, key=lambda n: (facts["envs"].get(n) or {}).get("audited", 0))
+    start, left = time.time(), []
+    for n in todo:
+        if time.time() - start > 100:
+            left.append(n)
+            continue
+        try:
+            rec = audit_env(n, found[n], cfg)
+        except ClusterError as e:
+            if not str(e).startswith("timed out"):
+                raise
+            rec = {"prefix": found[n], "fingerprint": "", "error": "took too long to answer"}
+        rec["audited"] = int(time.time())
+        store_audit(facts, n, rec)
+        save_facts(cfg, facts)
+    note = push_facts(cfg)
+    if left:
+        note += f"\nNot finished: {len(left)} environment(s) still to audit ({', '.join(left)}). Call again with envs set to those."
+    return show_audit(load_facts(cfg), cfg) + note
+
+
+def show_audit(facts, cfg):
+    if not facts["envs"]:
+        return "No environment audit yet. Run slurm_env_audit with action: run."
+    parts = defaultdict(set)
+    for p, ts in cluster_gpu_types(cfg).items():
+        for t in ts:
+            parts[t].add(p)
+    caps = {t: gpu_cap(t, cfg, facts) for t in parts}
+    rows, trouble, missing = [], [], []
+    order = sorted(facts["envs"])
+    states = {(e, t): env_support(e, caps[t], facts) for e in order for t in parts}
+    mark = {"verified": " (verified)", "inferred": ""}
+    for e in order:
+        r = facts["envs"][e]
+        ok = [t + mark[states[e, t][0]] for t in sorted(parts) if states[e, t][0] in mark]
+        rows.append((e, r.get("python", "?"), r.get("torch") or "-", r.get("cuda") or "-",
+                     " ".join(r.get("arches") or []) or "-", ", ".join(ok) or "-"))
+        no = [t for t in sorted(parts) if states[e, t][0] == "no"]
+        if r.get("error"):
+            trouble.append(f"{e}: {r['error']}")
+        elif no:
+            trouble.append(f"{e}: no kernels for {', '.join(no)}")
+        if r.get("ext"):
+            missing.append(f"{e} has packages compiled against PyTorch ({', '.join(r['ext'][:5])}); whether they were "
+                           "built for each GPU shows only in a smoke test")
+    grow, uncovered = [], []
+    for t in sorted(parts):
+        rank = {"verified": 0, "inferred": 1}
+        good = sorted((e for e in order if states[e, t][0] in rank), key=lambda e: rank[states[e, t][0]])
+        grow.append((t, "sm_" + caps[t].replace(".", "") if caps[t] else "?", ", ".join(sorted(parts[t])),
+                     ", ".join(f"{e} ({states[e, t][0]})" for e in good[:4]) or "none"))
+        if not caps[t]:
+            missing.append(f"the compute capability of {t} (set gpu_cap with slurm_config, or it is recorded once a "
+                           "pick-env.sh job runs there)")
+        elif not good:
+            uncovered.append(t)
+    out = ["## Environments", table(["Conda environment", "Python", "PyTorch", "CUDA", "Supported SMs", "Compatible GPUs"], rows),
+           "", "## GPU types", table(["GPU type", "SM", "Partitions", "Environments that support it"], grow),
+           "", "Compatible means inferred from the GPU architectures PyTorch was compiled for, unless marked verified (a "
+           "job or probe ran there)."]
+    if trouble:
+        out += ["", "## Problems"] + [f"- {x}" for x in trouble]
+    if missing:
+        out += ["", "## Not known"] + [f"- {x}" for x in missing]
+    if uncovered:
+        out += ["", "No environment supports " + ", ".join(uncovered) + ": building one needs the user's approval "
+                "(slurm-gpu-envs skill)."]
+    return "\n".join(out)
+
+
+# ---- which environments a project uses
+
+def str_list(v):
+    xs = [x for x in re.split(r"[,\s]+", v) if x] if isinstance(v, str) else [str(x) for x in (v or [])]
+    bad = [x for x in xs if not ENV_NAME.match(x)]
+    if bad:
+        raise ClusterError(f"not a conda environment name: {bad[0]!r}")
+    return xs
+
+
+def merge_env_settings(changes, cfg):
+    """Merge environment settings into the saved ones, so one project's answer doesn't erase another's."""
+    for k in ("gpu_cap", "env_groups", "project_envs"):
+        if k in changes:
+            new = json.loads(changes[k]) if isinstance(changes[k], str) else changes[k]
+            if k == "env_groups":
+                new = {g: str_list(v) for g, v in new.items()}
+            if k == "gpu_cap" and any(not cap_pair(v) for v in new.values()):
+                raise ClusterError("gpu_cap values look like \"9.0\"")
+            changes[k] = {**(cfg.get(k) or {}), **new}
+    if "env_declined" in changes:
+        changes["env_declined"] = sorted(set(cfg.get("env_declined") or []) | set(str_list(changes["env_declined"])))
+
+
+def script_envs(text):
+    """(how, environments) a batch script activates: "pick" (pick-env.sh), "plain" (conda activate), or None when there
+    is no such line or its name is a variable."""
+    how, envs = None, []
+    for line in text.splitlines():
+        line = line.strip()
+        m = re.search(r"(?:^|[;&|(]\s*)(?:source|\.)\s+(\S*pick-env\.sh\"?)\s+([^;&|#]+)", line)
+        if m and not line.startswith("#"):
+            try:
+                words = [re.sub(r"^\d+(?:\.\d+)?:", "", w) for w in shlex.split(m.group(2))]
+            except ValueError:
+                words = ["$"]
+            return ("pick", words) if words and all(ENV_NAME.match(w) for w in words) else (None, [])
+        m = re.search(r"(?:^|[;&|(]\s*)(?:conda|mamba|micromamba|source)\s+activate\s+[\"']?([^\s;&|)\"']+)", line)
+        if m and not line.startswith("#"):
+            how, envs = ("plain", [m.group(1)]) if ENV_NAME.match(m.group(1)) else (None, [])
+    return how, envs
+
+
+def read_script(args, cfg):
+    if not args.get("script"):
+        return ""
+    try:
+        return run(f"{cd_cmd(args.get('remote_dir') or '.')} && head -c 20000 {shlex.quote(args['script'])}", cfg)
+    except ClusterError:
+        return ""  # e.g. not pulled on the cluster yet
+
+
+def project_envs(args, cfg):
+    """The environments a run may use: given, else the project's saved group, else the script's own."""
+    proj = (args.get("remote_dir") or "").rstrip("/").split("/")[-1]
+    given = str_list(args.get("envs"))
+    groups, saved = cfg.get("env_groups") or {}, (cfg.get("project_envs") or {}).get(proj)
+    res = {"project": proj, "saved": bool(saved), "envs": given, "from": "given"}
+    if not given and saved:
+        res.update(envs=list(groups.get(saved) or [saved]), **{"from": f"the project's saved group {saved}"})
+    if not res["envs"]:
+        _how, envs = script_envs(read_script(args, cfg))
+        res.update(envs=envs, **{"from": "the script"})
+        if envs and envs[0] in groups:  # a group approved for another project applies here too
+            res.update(envs=list(groups[envs[0]]), **{"from": f"your approved group {envs[0]}"})
+    return res
+
+
+def pair_candidates(envs, caps, facts, cfg):
+    """Environments that could join these to cover capabilities they don't: same Python, and every package of the first
+    environment. Returns [(env, missing packages, changed versions)], complete ones first."""
+    main = facts["envs"].get(envs[0]) or {}
+    base = {k: v for k, v in (main.get("pkgs") or {}).items() if not BUILD_PKGS.match(k)}
+    declined, res = set(cfg.get("env_declined") or []), []
+    for e, r in facts["envs"].items():
+        if e in envs or f"{envs[0]}+{e}" in declined or not base or not r.get("pkgs") or \
+                r.get("python", "").split(".")[:2] != main.get("python", "").split(".")[:2]:
+            continue
+        if not any(env_support(e, c, facts)[0] in ("verified", "inferred") for c in caps):
+            continue
+        lacks = sorted(k for k in base if k not in r["pkgs"])
+        if len(lacks) <= max(3, len(base) // 10):
+            res.append((e, lacks, sorted(k for k in base if k in r["pkgs"] and r["pkgs"][k] != base[k])))
+    return sorted(res, key=lambda x: (len(x[1]), len(x[2])))
+
+
+def some(xs, n=5):
+    return ", ".join(xs[:n]) + (f" and {len(xs) - n} more" if len(xs) > n else "")
+
+
+def plan_env_lines(penv, left_out, unknown, good, facts, cfg, array):
+    """The plan's environment section: what the job activates, GPU types left out and why, and what to ask."""
+    envs, proj = penv["envs"], penv["project"]
+    out = ["", "## Environment"]
+    if not facts["envs"]:
+        out.append("Not audited yet, so GPU support is unknown and no GPU type is left out for it. Run slurm_env_audit "
+                   "(no job needed), then plan again.")
+    if not envs:
+        out.append("The project's environments aren't known: pass envs, or script and remote_dir. No GPU type is left out for it.")
+        if facts["envs"] and proj and not penv["saved"]:
+            out.append(f"QUESTION FOR THE USER: which conda environments does {proj} use? (Audited: {some(sorted(facts['envs']), 12)}.) "
+                       "Save it with slurm_config env_groups and project_envs, then plan again.")
+        return out
+    out.append(f"Activate line (from {penv['from']}): source scripts/pick-env.sh {' '.join(envs)}")
+    for t, (cap, why) in sorted(left_out.items()):
+        out.append(f"Left out: {t} (sm_{str(cap).replace('.', '')}): {why}. It comes back once an environment supports it.")
+    for t, why in sorted(unknown.items()):
+        out.append(f"Kept, support unknown: {t}: {why}.")
+    if not facts["envs"]:
+        return out
+    main = envs[0]
+    cand = pair_candidates(envs, {c for c, _w in left_out.values()}, facts, cfg) if left_out else []
+    full = [c for c in cand if not c[1]]
+    if full:
+        e, _lacks, diff = full[0]
+        gets = sorted(t for t, (c, _w) in left_out.items() if env_support(e, c, facts)[0] in ("verified", "inferred"))
+        out.append(f"QUESTION FOR THE USER: {main} can't run on {', '.join(gets)}, but {e} can, and it has every package of "
+                   f"{main}" + (f" ({len(diff)} with another version: {some(diff)})" if diff else "") +
+                   f". Pair them{f' for {proj}' if proj else ''}? Jobs keep using {main} wherever it works.")
+        yes = {"env_groups": {main: envs + [e]}, **({"project_envs": {proj: main}} if proj else {})}
+        out.append(f"If yes: slurm_config {json.dumps(yes)}, then plan again. If no: slurm_config "
+                   + json.dumps({"env_declined": [f"{main}+{e}"], **({"project_envs": {proj: main}} if proj else {})}) + ".")
+    elif left_out:
+        if cand:
+            out.append(f"Closest environment: {cand[0][0]}, but it lacks {some(cand[0][1])}.")
+        out.append("No existing environment can be paired to cover " + ", ".join(sorted(left_out)) + ". Building one needs the "
+                   "user's approval (slurm-gpu-envs skill); offer it, don't wait for it.")
+    if not full and proj and not penv["saved"] and penv["from"] != "given":
+        out.append(f"QUESTION FOR THE USER: {proj} seems to use {' + '.join(envs)} (from {penv['from']}). Is that the right "
+                   "environment for it? If yes: slurm_config " + json.dumps({"env_groups": {main: envs}, "project_envs": {proj: main}}) + ".")
+    if array and len(envs) > 1:
+        caps = {nd["cap"] for nd in good if nd["cap"]}
+        if not any(all(env_support(e, c, facts)[0] != "no" for c in caps) for e in envs):
+            out.append("Note: tasks of this array can run in different environments, and results can differ slightly between "
+                       "PyTorch versions. If they are compared with each other, plan again with same_env: true.")
+    return out
+
+
+def env_warning(args, cfg):
+    """After a submission: warn when the job can land on a GPU type its script's environments don't support."""
+    facts = load_facts(cfg)
+    if not (facts["envs"] or facts["evidence"]) or re.match(r"^(?:gpu:)?0$", str(args.get("gres", ""))):
+        return ""
+    m = GPU_RX.search(str(args.get("gres", "")))
+    if not m:
+        return ""
+    if m.group(1):
+        types = {m.group(1)}
+    else:
+        want = [p for p in str(args.get("partition") or "").split(",") if p]
+        types = {t for p, ts in cluster_gpu_types(cfg).items() if not want or p in want for t in ts}
+        toks = [gpu_key(x) for x in re.split(r"[|&,]", str(args.get("constraint") or "")) if x]
+        if toks:
+            types = {t for t in types if any(gpu_key(t) in k or k in gpu_key(t) for k in toks)}
+    how, envs = script_envs(read_script(args, cfg))
+    bad = sorted(t for t in types if envs and best_support(envs, gpu_cap(t, cfg, facts), facts)[0] == "no")
+    if not bad:
+        return ""
+    return (f"\nWarning: this job may land on {', '.join(bad)}, which its environment{'s' if len(envs) > 1 else ''} "
+            f"({', '.join(envs)}) can't run on. " +
+            ("pick-env.sh will stop it there before it runs any code." if how == "pick" else
+             "It would fail there: activate with pick-env.sh and a paired environment (slurm-gpu-envs skill).") +
+            " slurm_plan leaves such GPU types out.")
 
 
 def norm_args(args):
@@ -588,7 +1119,7 @@ def t_submit(args, cfg):
         msg += (f"\nChain of {chain}: each link starts after the previous one ends for any reason "
                 "(afterany), so the script must resume from its latest checkpoint and exit at once when "
                 "training is already done.")
-    return msg + env_warning(args, cfg) + scout_hint(cfg)
+    return msg + env_warning(args, cfg) + push_facts(cfg) + scout_hint(cfg)
 
 
 # ---------------------------------------------------------------- launch files to git
@@ -1418,18 +1949,18 @@ def t_availability(args, cfg):
             if p in usable:
                 pend[p][0] += 1
                 pend[p][1] += n
-    matrix = load_matrix()
+    facts = load_facts(cfg)
+    penv = project_envs(args, cfg)["envs"] if args.get("envs") or args.get("remote_dir") else None
 
     def env_ok(t):
-        if t not in matrix:
-            return "?"
-        return "yes" if any(e.get("ok") for e in matrix[t].get("envs", {}).values()) else "NO"
+        states = [env_support(e, gpu_cap(t, cfg, facts), facts)[0] for e in (penv or facts["envs"])]
+        return "yes" if set(states) & {"verified", "inferred"} else "NO" if states and set(states) == {"no"} else "?"
 
     avail = [(p, t, a[0], a[1], a[2], a[3], pend[p][0], pend[p][1], env_ok(t), usable[p].get("MaxTime", ""))
              for (p, t), a in sorted(agg.items(), key=lambda kv_: (-kv_[1][3], kv_[0]))]
     out = ["## GPUs in partitions you can use (totals only)",
            table(["Partition", "GPU", "Nodes", "GPUs", "In use", "Free now", "Jobs pending", "GPUs pending",
-                  "Env works", "Max time"], avail)]
+                  "Env works" if penv else "Any env works", "Max time"], avail)]
     mine_run = sum(sum(gpus(l.split("|")[1]).values()) for l in s["MINE"] if l.startswith("RUNNING"))
     reasons = defaultdict(int)
     for l in s["MINE"]:
@@ -1942,7 +2473,10 @@ def t_plan(args, cfg):
                      "slurm_submit arguments: " + json.dumps(alt)]
     budget = float(args["max_su_per_hour"]) if args.get("max_su_per_hour") not in (None, "") else None
     def_mem = lambda part: float(usable.get(part, {}).get("DefMemPerCPU", 0) or 0) / 1024 * (cpus or 1)
-    matrix = load_matrix()
+    penv = project_envs(args, cfg)
+    facts = refresh_facts(cfg, penv["envs"])
+    same_env = bool(args.get("same_env"))
+    env_out, env_unknown = {}, {}
     try:
         part_types = cluster_gpu_types(cfg)
     except ClusterError:
@@ -1972,18 +2506,34 @@ def t_plan(args, cfg):
             why.append(f"partition max time {fmt_time(mt)[:-3]}")
         if SHORT_PART.search(nd["part"]):
             why.append("interactive/debug partition")
-        if nd["type"] in matrix and not any(e.get("ok") for e in matrix[nd["type"]].get("envs", {}).values()):
-            why.append("no working environment (slurm-gpu-envs)")
-        elif choices.get(nd["type"].lower()) == "block":
+        nd["cap"] = gpu_cap(nd["type"], cfg, facts, nd["feats"])
+        choice = choices.get(nd["type"].lower())
+        state, reason = best_support(penv["envs"], nd["cap"], facts)
+        if choice == "block":
             why.append(f"you blocked it for {name}")
+        elif state == "no" and choice != "allow":
+            why.append("no environment of this project supports it")
+            env_out[nd["type"]] = (nd["cap"], reason)
+        elif state == "unknown" and penv["envs"] and not why:
+            env_unknown[nd["type"]] = reason
         nd["why"] = why
         nd["now"] = live and not why and nd["state"] in ("idle", "mix", "mixed") and nd["free"] >= n and \
             (not cpus or nd["cpu_idle"] >= cpus) and (not mem or nd["mem_free"] >= mem)
+    if same_env and penv["envs"]:  # keep every task in one environment: the one that covers the most nodes
+        fits = lambda e: [nd for nd in nodes if not nd["why"] and env_support(e, nd["cap"], facts)[0] != "no"]
+        one = max(penv["envs"], key=lambda e: len(fits(e)))
+        keep = {id(nd) for nd in fits(one)}
+        for nd in nodes:
+            if not nd["why"] and id(nd) not in keep:
+                nd["why"], nd["now"] = [f"same_env: {one} doesn't support it"], False
+        penv = dict(penv, envs=[one])
     good = [nd for nd in nodes if not nd["why"]]
     bad = [nd for nd in nodes if nd["why"]]
+    ask_types = [t for t in ask_types if t not in {k.lower() for k in env_out}]  # already explained by the environment
+    env_lines = plan_env_lines(penv, env_out, env_unknown, good, facts, cfg, bool(args.get("array") or args.get("by_task")))
     if not good:
         reasons = sorted({f"{nd['type']}: {', '.join(nd['why'])}" for nd in bad})
-        return "\n".join(lines + ["", "No GPU you can use fits this run:", *[f"- {r}" for r in reasons]] + slice_alt)
+        return "\n".join(lines + ["", "No GPU you can use fits this run:", *[f"- {r}" for r in reasons]] + env_lines + slice_alt)
 
     # Express "any of these GPUs": whole partitions where every GPU node fits, plus mixed partitions via --constraint
     parts_all = sorted({nd["part"] for nd in good})
@@ -2036,6 +2586,7 @@ def t_plan(args, cfg):
     skipped = sorted({f"{nd['type']} ({', '.join(nd['why'])})" for nd in bad})
     if skipped:
         lines.append("Left out: " + "; ".join(skipped) + ".")
+    lines += env_lines
     if ask_types and name:
         lines += ["", "QUESTION FOR THE USER (ask before submitting): " + "; ".join(
             f"GPU type {t} keeps failing for {name}: its runs there failed within 2 minutes and none completed "
@@ -2098,8 +2649,9 @@ def t_plan(args, cfg):
             lines.append("Scheduler estimate (sbatch --test-only): " + (f"start {m.group(1)}" if m else est.strip()[:160]))
         except ClusterError as e:
             lines.append(f"Scheduler estimate failed: {str(e)[:160]}")
-    lines.append("The job may land on any of these GPU types: start it with pick-env.sh (slurm-gpu-envs) so it "
-                 "activates the environment that works on the GPU it gets.")
+    if constraint is None and any(nd["part"] in parts and nd["type"] in env_out for nd in bad):
+        lines.append("Note: these partitions also hold a GPU type the project's environments don't support, and no node "
+                     "feature separates them. pick-env.sh stops a job that lands there before it runs any code.")
     return "\n".join(lines)
 
 
@@ -2376,6 +2928,9 @@ def t_env_probe(args, cfg):
             matrix[t] = {"gpu": name, "compute_cap": cap, "driver": drv, "job": jid,
                          "probed": time.strftime("%Y-%m-%d"), "envs": envs}
         matrix_p.write_text(json.dumps(matrix, indent=2))
+        facts = load_facts(cfg)
+        import_matrix(facts, {t: matrix[t] for t in jobs if t in matrix})
+        save_facts(cfg, facts)
         note = ("\nStill waiting: " + ", ".join(waiting)) if waiting else ""
         return show_matrix(matrix) + note
     return show_matrix(load_matrix())
@@ -2426,7 +2981,8 @@ REASONS = {
 ALLOC_FAIL = r"can't allocate memory|Cannot allocate memory|std::bad_alloc|MemoryError"
 LOG_ERRORS = [
     (r"CUDA out of memory|OutOfMemoryError", "GPU out of memory: smaller batch, gradient accumulation or a bigger GPU."),
-    (r"no kernel image is available|not compatible with the current PyTorch|named symbol not found", "The environment's PyTorch doesn't support this GPU: run it in an environment built for this GPU (slurm-gpu-envs skill)."),
+    (r"^pick-env: no environment", "No environment of this project supports the GPU the job landed on: pair or build one (slurm-gpu-envs skill)."),
+    (NO_KERNEL, "The environment's PyTorch doesn't support this GPU: run it in an environment built for this GPU (slurm-gpu-envs skill)."),
     (ALLOC_FAIL, "The node ran out of memory while the job used far less than it asked for (other jobs on the node, "
                  "or memory reserved but not used, e.g. by data-loader workers): relaunch with --mem × 1.4. slurm_plan "
                  "raises the request for this job from now on."),
@@ -2544,13 +3100,17 @@ def t_doctor(args, cfg):
         # the last matching lines of the log tail, plus a node-memory failure anywhere in the log (it can sit above a
         # long traceback)
         cmds = "; ".join(f'echo ==L{i}; {{ tail -n 80 "{e[5]}" 2>/dev/null | grep -iE '
-                         f'"out of memory|no kernel image|not compatible|oom|killed|ModuleNotFound|ImportError|quota|NCCL|watchdog|socket|Address already|TIME LIMIT|Traceback|Error" | grep -v error_file | tail -n 3; '
-                         f'grep -m1 -iE "{ALLOC_FAIL}" "{e[5]}" 2>/dev/null; }}'
+                         f'"out of memory|no kernel image|not compatible|oom|killed|ModuleNotFound|ImportError|quota|NCCL|watchdog|socket|Address already|TIME LIMIT|Traceback|Error|named symbol not found|pick-env: no env" | grep -v error_file | tail -n 3; '
+                         f'grep -m1 -iE "{ALLOC_FAIL}" "{e[5]}" 2>/dev/null; grep -m1 "^pick-env: GPU" "{e[5]}" 2>/dev/null; }}'
                          for i, e in enumerate(ended))
         logs = sections(run(cmds, cfg, timeout=90))
     rows_end = []
     for i, (jid, name, state, code, elapsed, _p) in enumerate(ended):
         lines = logs.get(f"L{i}", [])
+        picked = [l for l in lines if l.startswith("pick-env: GPU")]
+        lines = [l for l in lines if l not in picked]
+        if picked and any(re.search(NO_KERNEL, l, re.I) for l in lines):
+            note_failure(cfg, picked[0], jid)
         hint = next((h for rx, h in LOG_ERRORS if any(re.search(rx, l, re.I) for l in lines)), "")
         if state.startswith("TIMEOUT"):
             hint = ("A resume job is queued behind it." if re.search(rf"\b{base_id(jid)}\b", waiting_on)
@@ -2828,6 +3388,14 @@ TOOLS = {
                        gpu_scout={"type": "string", "enum": ["off", "on", "auto"]}, env_setup={"type": "string"},
                        envs={"type": "array", "items": {"type": "string"}}, scout_min_pending={"type": "integer"},
                        gpu_mem={"type": "object", "description": "GB per GPU by gres type, for types the built-in table lacks"},
+                       gpu_cap={"type": "object", "description": "compute capability by gres type, for types the "
+                                "built-in table lacks, e.g. {\"mygpu\": \"9.0\"}"},
+                       env_groups={"type": "object", "description": "environments the user approved as interchangeable, "
+                                   "preferred one first, e.g. {\"main\": [\"main\", \"main-cu128\"]}; merged"},
+                       project_envs={"type": "object", "description": "the environment group each project uses, by "
+                                     "project folder name, e.g. {\"vision\": \"main\"}; merged"},
+                       env_declined={"type": "array", "items": {"type": "string"}, "description": "pairs the user "
+                                     "declined, as \"main+other\", so they aren't suggested again; merged"},
                        launcher_model={"type": "string", "enum": list(AGENT_MODELS), "description": "model for the "
                                      "slurm-launcher agent (default haiku); inherit = same as the main session"},
                      triage_model={"type": "string", "enum": list(AGENT_MODELS), "description": "model for the "
@@ -2903,8 +3471,16 @@ TOOLS = {
                            "and, given a script, a start estimate for each candidate partition run separately. "
                            "Never shows other users' names or jobs.",
                            S(partitions={"type": "array", "items": {"type": "string"}}, script={"type": "string"},
-                             remote_dir={"type": "string"}, gres={"type": "string"}, time={"type": "string"})),
-    "slurm_env_probe": (t_env_probe, "Find which conda environment works on which GPU type: action submit sends one tiny "
+                             remote_dir={"type": "string"}, gres={"type": "string"}, time={"type": "string"},
+                             envs={"type": "array", "items": {"type": "string"}})),
+    "slurm_env_audit": (t_env_audit, "Which conda environment supports which GPU type, without submitting a job: reads "
+                        "each environment's Python, PyTorch, CUDA build and compiled GPU architectures on the login node, and "
+                        "compares them with the cluster's GPU types. run audits all environments (or the ones in envs) "
+                        "and may need a second call to finish; show prints the saved result. Never changes an "
+                        "environment; writes one small facts file in the user's cluster home for pick-env.sh.",
+                        S(action={"type": "string", "enum": ["run", "show"]},
+                          envs={"type": "array", "items": {"type": "string"}})),
+    "slurm_env_probe": (t_env_probe, "Optional check on real GPUs (slurm_env_audit needs no job). Find which conda environment works on which GPU type: action submit sends one tiny "
                         "job per GPU type that tests each environment (torch version, CUDA build, arch list, a CUDA op); "
                         "collect reads the results into a saved matrix; show prints it.",
                         S(action={"type": "string", "enum": ["submit", "collect", "show"]},
@@ -2943,6 +3519,10 @@ TOOLS = {
                      by_task={"type": "boolean", "description": "job arrays: size each array task from its own past runs "
                               "and group them into at most 3 requests (needs script, plus script_args/export as submitted)"},
                      remote_dir={"type": "string"},
+                     envs={"type": "array", "items": {"type": "string"}, "description": "conda environments this run "
+                           "may use, preferred first (default: the project's saved group, else the script's activate line)"},
+                     same_env={"type": "boolean", "description": "keep every task in one environment, so results are "
+                               "directly comparable; leaves out GPU types it doesn't support"},
                      light={"type": "boolean", "description": "inference, evaluation or a small model: GPU slices "
                             "(MIG) may run it, so include them in the request"},
                      max_su_per_hour={"type": "number", "description": "leave out GPU types that bill more than this"})),

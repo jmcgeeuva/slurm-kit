@@ -94,6 +94,12 @@ Or write the config file yourself ([where it goes](CONFIG.md)):
 
 `host` is the alias from `~/.ssh/config`. Paths in `out_root` and `workdir` are paths **on the cluster**. `$USER` in `out_root` is expanded there; write `out_root` with `$USER` or `$HOME`, not `~`. All settings are explained in [CONFIG.md](CONFIG.md).
 
+If you use conda, also give the line that makes `conda activate` work in a batch job at your site, for example:
+
+> set env_setup to "module load miniforge"
+
+That is the only environment setup. On your first launch, slurm-kit works out which of your environments supports which GPU, and asks before pairing any ([details](CONFIG.md#per-gpu-environments)).
+
 ## 5. First things to ask
 
 - "What's in my queue?"

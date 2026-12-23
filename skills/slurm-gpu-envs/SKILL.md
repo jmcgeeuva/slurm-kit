@@ -1,36 +1,59 @@
 ---
 name: slurm-gpu-envs
-description: Make jobs run on every GPU type a cluster may give them by matching a conda environment to each GPU (e.g. a CUDA 12.8 PyTorch env for Blackwell B200/RTX PRO 6000, the usual env elsewhere), instead of excluding nodes. Use when a job fails with "no kernel image is available", "not compatible with the current PyTorch installation" or "sm_100/sm_120 is not supported", when setting up a new cluster or GPU type, or when choosing which environment a launcher should activate.
+description: Make jobs run on every GPU type a cluster may give them by matching conda environments to GPUs from facts (the GPU architectures each environment's PyTorch was compiled for), instead of excluding nodes. Audits environments without submitting a job, pairs the ones that cover different GPUs (e.g. a CUDA 12.8 build for Blackwell B200/RTX PRO 6000), and picks the right one when the job starts. Use when the user asks which environment works on which GPU, when a job fails with "no kernel image is available", "not compatible with the current PyTorch installation" or "sm_100/sm_120 is not supported", when setting up a new cluster, project or GPU type, or after creating or changing an environment.
 license: MIT
 compatibility: Needs the slurm MCP server from this plugin and conda environments on the cluster.
 ---
 
-# One environment per GPU type, never node exclusion
+# The right environment for every GPU
 
-Newer GPUs need a newer PyTorch/CUDA build: Blackwell (compute capability 10.x, 12.x) needs CUDA 12.8+ wheels. The fix is the right environment on that GPU, chosen when the job starts. **Don't add `--exclude` or narrow the GPU types to dodge a GPU**, and never overwrite a script's existing `--exclude` list.
+Newer GPUs need a newer PyTorch/CUDA build: Blackwell (sm_100, sm_120) needs a CUDA 12.8+ build. The fix is the right environment on that GPU, chosen when the job starts. **Don't add `--exclude`**, and never overwrite a script's existing `--exclude` list.
 
-## 1. Know what works where
+## 1. Audit: what works where
 
-1. Set once: `slurm_config env_setup` (the line that makes `conda activate` work inside a job, e.g. `source /path/to/miniforge/etc/profile.d/conda.sh`) and `envs` (the environment names).
-2. `slurm_env_probe action: submit` with the GPU types the user's jobs can land on (from `slurm_availability`, or `sinfo -o %G`). One tiny job per type checks each environment: torch version, CUDA build, whether the GPU's `sm_XY` is in `torch.cuda.get_arch_list()`, and a real CUDA op.
-3. A few minutes later, `slurm_env_probe action: collect`. The matrix is saved; `slurm_submit` and `slurm_availability` use it from then on. Re-probe after changing an environment.
+`slurm_env_audit` reads every conda environment on the login node (Python, PyTorch, CUDA build, compiled GPU architectures) and compares them with the cluster's GPU types. It submits no job and never changes an environment. The only setup is `env_setup`: the line that makes `conda activate` work in a job. If it says environments are left to audit, call it again with those names.
 
-## 2. Pick the environment at job start
+How to read the result:
 
-Use [assets/pick-env.sh](assets/pick-env.sh) in the batch script (copy it into the project):
+| State | Meaning |
+|---|---|
+| verified | a job or probe completed there |
+| inferred | PyTorch has compiled kernels for that GPU (same major version, same or lower minor: sm_80 runs on sm_86, sm_90 doesn't run on sm_120) |
+| unknown | can't tell: no PyTorch, an unrecognised GPU, or only forward-compatible (PTX) code |
+| no | no kernels for that GPU, or a job failed for that reason |
 
-```bash
-source pick-env.sh "10.0:main-cu128" "main"   # compute capability >= 10.0 gets main-cu128, else main
-python train.py
+Always say which results are inferred. Packages with their own compiled code (flash-attn, xformers, ...) can fail on a GPU that PyTorch supports: the audit lists them, and only a smoke test settles it. `slurm_plan` re-audits an environment when it has changed.
+
+`slurm_env_probe` is optional: it submits one tiny job per GPU type to verify on the real GPU. Ask first.
+
+## 2. Pair environments
+
+A group lists environments that are interchangeable for a project, preferred one first. Groups are global, so several projects can share one; each project picks a group once:
+
+```
+slurm_config env_groups: {"main": ["main", "main-cu128"]}, project_envs: {"vision": "main"}
 ```
 
-It reads the GPU's compute capability with `nvidia-smi` and activates the first environment whose threshold it meets. Fill the rules from the probe matrix.
+`slurm_plan` suggests a pair when another environment has the same Python and every package, and covers a GPU type the first one doesn't. Pairing is the user's decision: ask once, save the answer (`env_declined: ["main+main-cu128"]` for a no), and it isn't asked again.
 
-## 3. When no environment works on a GPU type
+## 3. Pick at job start
 
-1. Say which GPU type and the error from the matrix.
-2. Propose building one: same packages as the main env, PyTorch from the CUDA 12.8+ index. List the package differences (`conda list` / `pip freeze` of both) and propose the install commands. Run them only after the user says yes (on a compute node or the login node per site rules; installs are light).
-3. Probe again, then add the rule to the launcher.
-4. Until it exists, choose GPU types with `--gres=gpu:<type>:N` for that job, and tell the user it's temporary.
+Copy [assets/pick-env.sh](assets/pick-env.sh) into the project's `scripts/` and replace the script's activate line with the plan's `Activate line`:
 
-Record the matrix in the project's `AGENTS.md`/`CLAUDE.md` site facts (env, torch, CUDA, GPU types verified).
+```bash
+source scripts/pick-env.sh main main-cu128
+```
+
+It reads the GPU, activates the first environment that supports it, and logs its choice. If none does, the job stops there with a clear message. Scripts with the older form (`"10.0:main-cu128" "main"`) keep working.
+
+If runs will be compared with each other, keep them in one environment: `slurm_plan same_env: true`.
+
+## 4. When no environment supports a GPU type
+
+`slurm_plan` leaves the type out, says why, and brings it back once an environment supports it. Offer to build one; don't block the launch on it:
+
+1. Show the plan: the new name, Python, PyTorch and CUDA versions, packages (`pip freeze` of the main environment, minus PyTorch and `nvidia-*`), which of them need compiling, and the exact commands. If one new environment would cover every GPU type, offer that too.
+2. Create it only after the user says yes, under a new name. Never change an existing environment.
+3. Run `slurm_env_audit envs: ["<new name>"]`, then add it to the group. If the audit shows it doesn't cover the GPU, say so and don't pair it.
+
+If the user wants the type kept or blocked instead, save `gpu_choices` (`"allow"` or `"block"`) for that job name.

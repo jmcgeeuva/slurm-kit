@@ -10,7 +10,7 @@ The server uses the first of these that is set:
 2. `$PLUGIN_DATA/config.json` or `$CLAUDE_PLUGIN_DATA/config.json`: the plugin's data folder, when the agent provides one.
 3. `~/.config/slurm-kit/config.json`.
 
-With no file at all, the server runs the built-in **demo cluster**. Files the tools write (`env_matrix.json` from the environment probe, probe job state) go in the same folder as the config.
+With no file at all, the server runs the built-in **demo cluster**. Files the tools write (`env_facts.json` from the environment audit, `env_matrix.json` from the probe, probe job state) go in the same folder as the config.
 
 ## Settings
 
@@ -36,9 +36,13 @@ With no file at all, the server runs the built-in **demo cluster**. Files the to
 | `gpu_idle_hours` | none | Your site's limit for GPU jobs that leave their GPU idle, if it has one. `slurm_doctor` then shows the time left before a job would hit it. | `3` |
 | `launch_partitions` | `[]` | Partitions `slurm_plan` may use besides the ones you used in the last 30 days. Open partitions you have never used are left out on purpose, because some are reserved by policy rather than by Slurm settings. | `["gpu-h100"]` |
 | `scout_min_pending` | `2` | With `gpu_scout: "auto"`, how many of your jobs must be waiting before the scout is suggested. | `3` |
-| `env_setup` | `""` | Shell line that makes `conda activate` work inside a batch job on your site. Used by the environment probe, and run before every `sbatch` so jobs that inherit the submitting shell (`--export=ALL`) can find conda even over a non-interactive SSH connection. | `"module load miniforge && source activate base"` |
+| `env_setup` | `""` | Shell line that makes `conda activate` work inside a batch job on your site. The only setup the environment audit needs, and run before every `sbatch` so jobs that inherit the submitting shell (`--export=ALL`) can find conda even over a non-interactive SSH connection. | `"module load miniforge && source activate base"` |
 | `gpu_mem` | `{}` | GB of memory per GPU for gres type names the built-in table doesn't know (it covers common NVIDIA and AMD datacenter and workstation GPUs, and reads names like `1g.24gb`). Used by `slurm_efficiency` to pick a GPU type. | `{"l40s_custom": 48}` |
-| `envs` | `[]` | Conda environments the probe tests on each GPU type. | `["torch25", "torch211-cu128"]` |
+| `gpu_cap` | `{}` | NVIDIA compute capability for gres type names the built-in table doesn't know. One reported by a real job is used automatically. | `{"mygpu": "9.0"}` |
+| `env_groups` | `{}` | Conda environments you approved as interchangeable, preferred one first. slurm-kit suggests pairs and asks once. | `{"torch25": ["torch25", "torch211-cu128"]}` |
+| `project_envs` | `{}` | Which group each project uses, by project folder name. | `{"vision": "torch25"}` |
+| `env_declined` | `[]` | Pairs you said no to, so they aren't suggested again. | `["torch25+old-env"]` |
+| `envs` | `[]` | Conda environments the optional probe tests on each GPU type. The audit finds environments by itself. | `["torch25", "torch211-cu128"]` |
 
 ## Full example
 
@@ -51,7 +55,8 @@ With no file at all, the server runs the built-in **demo cluster**. Files the to
   "gpu_scout": "auto",
   "scout_min_pending": 2,
   "env_setup": "module load miniforge",
-  "envs": ["torch25", "torch211-cu128"]
+  "env_groups": {"torch25": ["torch25", "torch211-cu128"]},
+  "project_envs": {"vision": "torch25"}
 }
 ```
 
@@ -65,11 +70,21 @@ SLURM_KIT_CONFIG=~/.config/slurm-kit/clusterA.json claude
 
 ## Per-GPU environments
 
-On clusters with mixed GPU generations, one conda environment often fails on the newest GPUs ("no kernel image is available"). Instead of excluding those nodes, slurm-kit finds which environment works where:
+On clusters with mixed GPU generations, one conda environment often fails on the newest GPUs ("no kernel image is available"). Instead of excluding those nodes, slurm-kit works out which environment supports which GPU, and each job activates the right one when it starts. The only setup is `env_setup`.
 
-1. Set `envs` (and `env_setup` if needed), then ask "probe my environments on every GPU type". This submits one tiny job per GPU type.
-2. Ask "collect the probe results" when they finish. The matrix is saved as `env_matrix.json` next to the config.
-3. From then on, submits warn when a job could land on a GPU type with no working environment, and the `slurm-gpu-envs` skill can add [`pick-env.sh`](../skills/slurm-gpu-envs/assets/pick-env.sh) to your batch script so the job activates the right one at start.
+1. **Audit.** Ask "which of my environments work on which GPUs?". slurm-kit reads each environment's PyTorch on the login node and compares the GPU architectures it was compiled for with the cluster's GPUs. No job is submitted and no environment is changed. Launches do this on their own the first time.
+2. **Pair.** If your project's environment doesn't support a GPU type and another one with the same packages does, slurm-kit asks once whether to pair them, and remembers. Pairs are shared by all your projects.
+3. **Launch.** The launcher replaces your script's `conda activate` line with [`pick-env.sh`](../skills/slurm-gpu-envs/assets/pick-env.sh), which activates the first environment in the list that supports the GPU the job got:
+
+   ```bash
+   source scripts/pick-env.sh torch25 torch211-cu128
+   ```
+
+A GPU type that none of the project's environments supports is left out of the request, with the reason, and comes back once an environment supports it. A type whose support can't be determined stays in. Results are "inferred" from the compiled architectures until a job completes there, and then "verified".
+
+What is stored: `env_facts.json` next to the config (per cluster), and on the cluster `~/.config/slurm-kit/env-facts.tsv` (what each environment supports) and `env-runs/` (one line per environment and GPU, written by `pick-env.sh`).
+
+To verify on the GPUs themselves, ask "probe my environments on every GPU type": one tiny job per type.
 
 ## Safety hook
 

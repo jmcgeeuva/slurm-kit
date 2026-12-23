@@ -5,3 +5,4 @@ __pycache__/
 # local configs and probe results
 config.json
 env_matrix.json
+env_facts.json

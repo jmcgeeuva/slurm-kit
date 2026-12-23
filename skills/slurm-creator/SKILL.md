@@ -62,7 +62,7 @@ The script should:
 
 - carry every resource line from the plan: `--job-name`, `--account`, `--partition` (all fitting partitions, comma-separated), `--gres`, `--constraint` (when the plan gives one), `--cpus-per-task`, `--mem`, `--time`, `--array` when needed, and `--output`/`--error` under `<out_root>/<project>/logs/%x_%j.out` (`%x_%A_%a.out` for arrays);
 - open with a short **sizing comment**: each number and where it came from ("--mem 23G: peak 18.6G over 48 runs × 1.2"; "--cpus-per-task 5: num_workers=4 + main"). The next person (or the next launch) can then trust or update it;
-- `set -euo pipefail`; run `env_setup` and activate the project's environment (if the job may land on several GPU types and the project has an environment matrix, use `pick-env.sh` from `slurm-gpu-envs`);
+- `set -euo pipefail`; run `env_setup` and activate the project's environment (for a GPU job, copy `pick-env.sh` from `slurm-gpu-envs` into the project's `scripts/` and use the plan's `Activate line`, so the job starts in an environment that supports the GPU it gets);
 - set `OMP_NUM_THREADS`/`MKL_NUM_THREADS` to `$SLURM_CPUS_PER_TASK`, so libraries don't start more threads than the job was given;
 - print host, GPU model and memory, job id and array task at the start;
 - write outputs under `OUT="${SLURM_KIT_OUT:-<out_root>/<project>}"`, never home;

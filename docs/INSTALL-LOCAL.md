@@ -63,6 +63,12 @@ That writes `~/.config/slurm-kit/config.json` with `"host": "local"`. You can al
 
 `slurm_check` should answer with your user, the host name and the Slurm version. All settings are explained in [CONFIG.md](CONFIG.md).
 
+If you use conda, also give the line that makes `conda activate` work in a batch job at your site, for example:
+
+> set env_setup to "module load miniforge"
+
+That is the only environment setup. On your first launch, slurm-kit works out which of your environments supports which GPU, and asks before pairing any ([details](CONFIG.md#per-gpu-environments)).
+
 ## 5. First things to ask
 
 - "What's in my queue?"

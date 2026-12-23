@@ -5,11 +5,12 @@
 
 set -euo pipefail
 
-# Environment: make `conda activate` work, then pick the env that works on the GPU this job got.
+# Environment: make `conda activate` work, then pick the first env that supports the GPU this job got.
 # (Set env_setup in the slurm-kit config to the same line.)
 # source <miniforge>/etc/profile.d/conda.sh
 # pick-env.sh is copied into the project's scripts/ folder (from the slurm-gpu-envs skill) and committed.
-source "${SLURM_SUBMIT_DIR:-$PWD}/scripts/pick-env.sh" "10.0:CHANGE_ME_new_gpu_env" "CHANGE_ME_default_env"
+# Its arguments come from slurm_plan's "Activate line": the project's environments, preferred one first.
+source "${SLURM_SUBMIT_DIR:-$PWD}/scripts/pick-env.sh" CHANGE_ME_env
 
 echo "host $(hostname)  gpus: $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | paste -sd ';')"
 echo "cpus ${SLURM_CPUS_PER_TASK:-?}  job ${SLURM_JOB_ID:-local}"

@@ -37,7 +37,7 @@ If `slurm_check` fails to connect: ssh must work without a password prompt (a ke
 | How is training going? | `slurm_progress` (see the `slurm-watch` skill) |
 | Read a log | `slurm_tail` with `job_id`, or `path` for finished jobs |
 | Why did it fail, or why isn't it starting? | `slurm_doctor` (see the `slurm-doctor` skill) |
-| Which environment works on which GPU? | `slurm_env_probe` (see `slurm-gpu-envs`) |
+| Which environment works on which GPU? | `slurm_env_audit` (see `slurm-gpu-envs`) |
 | Run longer than the time limit | `slurm_submit` with `chain` (see `slurm-chain`) |
 | Requests too big / efficiency email | `slurm_efficiency` (see `slurm-rightsize`) |
 | "Is it worth using 4 GPUs?" | short tests at 1 and 4 GPUs, then `slurm_scaling` |

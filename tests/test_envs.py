@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""Environment choice: the compatibility rule, the audit, pairing, the plan, and pick-env.sh.
+
+Runs against the fake Slurm in tests/fakeslurm and fake conda environments; needs bash and nothing else.
+"""
+import importlib.machinery, importlib.util, json, os, subprocess, sys, tempfile, unittest
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parent.parent
+PICK = ROOT / "skills" / "slurm-gpu-envs" / "assets" / "pick-env.sh"
+loader = importlib.machinery.SourceFileLoader("slurm_mcp", str(ROOT / "mcp" / "slurm-mcp"))
+mcp = importlib.util.module_from_spec(importlib.util.spec_from_loader("slurm_mcp", loader))
+loader.exec_module(mcp)
+
+OLD = "sm_50 sm_60 sm_70 sm_75 sm_80 sm_86 sm_90"
+NEW = "sm_75 sm_80 sm_86 sm_90 sm_100 sm_120"
+CONDA = '''#!/bin/bash
+if [ "$1" = info ]; then cat "$FAKE_CONDA/info.json"
+elif [ "$1" = shell.bash ]; then echo 'conda() { local x=$UNSET_BY_CONDA; [ -d "$FAKE_CONDA/envs/$2" ] || return 1; export CONDA_DEFAULT_ENV=$2 PATH="$FAKE_CONDA/envs/$2/bin:$PATH"; }'
+fi
+'''
+# a fake environment's Python: answers the audit from audit.json, and pick-env.sh's live check from its architectures
+PYTHON = '''#!/bin/bash
+D="$(cd "$(dirname "$0")/.." && pwd)"
+case "$2" in
+  *RKAUDIT*) [ -f "$D/audit.json" ] && echo "RKAUDIT $(cat "$D/audit.json")" ;;
+  *) cat "$D/arches" ;;
+esac
+'''
+
+
+def script(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(0o755)
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.d = d = Path(tmp.name).resolve()
+        for n in ("sbatch", "squeue", "sinfo", "sacct", "scontrol", "sstat", "scancel", "sshare", "sacctmgr"):
+            script(d / "bin" / n, f'#!/bin/bash\nexec -a {n} "{sys.executable}" "{d}/bin/fake/{n}" "$@"\n')
+            (d / "bin" / "fake").mkdir(exist_ok=True)
+            (d / "bin" / "fake" / n).symlink_to(ROOT / "tests" / "fakeslurm" / "fakeslurm.py")
+        script(d / "bin" / "conda", CONDA)
+        (d / "home").mkdir()
+        self.env("main", OLD, {"numpy": "1.26", "timm": "1.0", "torch": "2.5"})
+        self.env("main-new", NEW, {"numpy": "2.1", "timm": "1.0", "torch": "2.11"})
+        self.proj = d / "vision"
+        script(self.proj / "train.sbatch", "#!/bin/bash\nsource activate main\npython train.py\n")
+        old = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(old)))
+        os.environ.update(HOME=str(d / "home"), USER="demo", FAKE_CONDA=str(d / "conda"), FAKE_SLURM_DIR=str(d / "slurm"),
+                          SLURM_KIT_CONFIG=str(d / "cfg" / "config.json"), PATH=f"{d / 'bin'}:{os.environ['PATH']}")
+        for k in ("SLURM_JOB_ID", "SLURM_KIT_ENV_FACTS", "CONDA_PREFIX"):
+            os.environ.pop(k, None)
+        self.call("config", host="local", out_root=str(d / "out"), env_setup=f"export PATH={d / 'bin'}:$PATH",
+                  launch_partitions=["gpu"])
+
+    def env(self, name, arches, pkgs, python="3.11.9", **extra):
+        p = self.d / "conda" / "envs" / name
+        script(p / "bin" / "python", PYTHON)
+        (p / "lib" / "python3.11" / "site-packages").mkdir(parents=True, exist_ok=True)
+        (p / "conda-meta").mkdir(exist_ok=True)
+        with open(p / "conda-meta" / "history", "a") as f:
+            f.write("changed\n")
+        (p / "arches").write_text(arches + "\n")
+        (p / "audit.json").write_text(json.dumps({"python": python, "torch": pkgs.get("torch"), "cuda": "12.x", "time": 1000,
+                                                  "ext": [], "pkgs": pkgs, "arches": arches.split(), **extra}))
+        envs = sorted(str(x) for x in (self.d / "conda" / "envs").iterdir())
+        (self.d / "conda" / "info.json").write_text(json.dumps({"root_prefix": str(self.d / "conda"), "envs": envs}))
+
+    def call(self, tool, **args):
+        return mcp.TOOLS["slurm_" + tool][0](args, mcp.load_config())
+
+    def plan(self, **args):
+        return self.call("plan", **{"gpus": 1, "gpu_mem": 40, "script": "train.sbatch", "remote_dir": str(self.proj), **args})
+
+    def pair(self):
+        self.call("config", env_groups={"main": ["main", "main-new"]}, project_envs={"vision": "main"})
+
+    def tsv(self):
+        return (self.d / "home" / ".config" / "slurm-kit" / "env-facts.tsv").read_text()
+
+
+class Rule(unittest.TestCase):
+    def state(self, arches, cap, ev=None):
+        return mcp.env_support("e", cap, {"envs": {"e": {"torch": "2", "arches": arches.split()}}, "caps": {},
+                                          "evidence": {"e": ev or {}}})[0]
+
+    CASES = [(OLD, "12.0", "no"), (OLD, "10.0", "no"), (OLD, "9.0", "inferred"), (NEW, "12.0", "inferred"), (NEW, "10.0", "inferred"),
+             ("sm_80", "8.6", "inferred"), ("sm_86", "8.0", "no"), ("sm_100", "12.0", "no"), (NEW, "7.0", "no"),
+             ("sm_90 compute_90", "12.0", "unknown"), ("sm_37 compute_37", "8.0", "unknown"), ("sm_90a", "9.0", "inferred"),
+             ("sm_80a", "8.6", "no"), ("", "8.0", "unknown"), ("gfx90a", "8.0", "unknown")]
+
+    def test_rule(self):
+        for arches, cap, want in self.CASES:
+            self.assertEqual(self.state(arches, cap), want, (arches, cap))
+        self.assertEqual(self.state(OLD, None), "unknown")
+        self.assertEqual(self.state(OLD, "12.0", {"12.0": {"ok": True, "job": "1"}}), "verified")
+        self.assertEqual(self.state(NEW, "12.0", {"12.0": {"ok": False, "job": "1"}}), "no")
+
+    def test_pick_env_uses_the_same_rule(self):
+        lib = PICK.read_text().split("_rk_live()")[0]
+        for arches, cap, want in self.CASES:
+            out = subprocess.run(["bash", "-c", lib + '\n_rk_state "$1" "$2" ""', "x", cap, arches], capture_output=True, text=True)
+            self.assertEqual(out.stdout.strip(), want, (arches, cap, out.stderr))
+
+    def test_gpu_names(self):
+        for name, cap in [("a100", "8.0"), ("a100_80gb", "8.0"), ("a10080", "8.0"), ("nvidia_h100_nvl", "9.0"), ("a10", "8.6"),
+                          ("rtx_pro_6000", "12.0"), ("rtx6000_ada", "8.9"), ("tesla_v100", "7.0"), ("v100_32gb", "7.0"),
+                          ("mi300x", None), ("1g.24gb", None), ("a1000", None)]:
+            self.assertEqual(mcp.gpu_cap(name, {}), cap, name)
+        self.assertEqual(mcp.gpu_cap("1g.24gb", {}, feats=["rtxpro6000", "mig"]), "12.0")
+        self.assertEqual(mcp.gpu_cap("mygpu", {"gpu_cap": {"mygpu": "9.0"}}), "9.0")
+
+    def test_script_lines(self):
+        for text, want in [("source activate main", ("plain", ["main"])), ("  conda activate 'a-b'", ("plain", ["a-b"])),
+                           ("module load x && conda activate base\nconda activate main", ("plain", ["main"])),
+                           ("# conda activate old\npython x.py", (None, [])), ("conda activate $E", (None, [])),
+                           ('source "$D/scripts/pick-env.sh" a b  # note', ("pick", ["a", "b"])),
+                           ('source pick-env.sh "10.0:new" "main"', ("pick", ["new", "main"]))]:
+            self.assertEqual(mcp.script_envs(text), want, text)
+
+
+class Audit(Case):
+    def test_audit_and_facts_file(self):
+        out = self.call("env_audit")
+        self.assertIn("main: no kernels for b200", out)
+        self.assertIn(f"main\t{OLD}\t-", self.tsv())
+        self.assertNotIn("Not finished", out)
+
+    def test_broken_env_is_unknown(self):
+        self.env("broken", "", {})
+        (self.d / "conda" / "envs" / "broken" / "audit.json").unlink()
+        self.assertIn("broken: its Python crashed", self.call("env_audit"))
+        self.assertEqual(mcp.env_support("broken", "8.0", mcp.load_facts(mcp.load_config()))[0], "unknown")
+
+    def test_no_conda(self):
+        self.call("config", env_setup="conda() { return 1; }")
+        with self.assertRaisesRegex(mcp.ClusterError, "env_setup"):
+            self.call("env_audit")
+
+    def test_change_is_reaudited_and_drops_evidence(self):
+        self.call("env_audit")
+        cfg = mcp.load_config()
+        facts = mcp.load_facts(cfg)
+        mcp.add_evidence(facts, "main", "8.0", True, "1")
+        mcp.save_facts(cfg, facts)
+        self.env("main", NEW, {"numpy": "1.26", "timm": "1.0", "torch": "2.11"})
+        out = self.plan()
+        self.assertNotIn("Left out: b200", out)
+        self.assertNotIn("main", mcp.load_facts(cfg)["evidence"])
+        self.assertIn(f"main\t{OLD}", self.tsv())  # a plan doesn't write to the cluster; the next submit does
+        self.call("submit", script="train.sbatch", remote_dir=str(self.proj), gres="gpu:1", partition="gpu")
+        self.assertIn(f"main\t{NEW}", self.tsv())
+
+    def test_facts_are_per_cluster(self):
+        self.call("env_audit")
+        self.assertEqual(mcp.load_facts({"host": "other"})["envs"], {})
+
+
+class Plan(Case):
+    def test_left_out_then_back_after_pairing(self):
+        self.call("env_audit")
+        out = self.plan()
+        self.assertIn("Left out: b200 (sm_100): main supports up to sm_90", out)
+        self.assertIn("QUESTION FOR THE USER: main can't run on b200, but main-new can", out)
+        self.assertNotIn("b200", out.split("slurm_submit arguments:")[1].splitlines()[0])
+        self.pair()
+        out = self.plan()
+        self.assertIn("source scripts/pick-env.sh main main-new", out)
+        self.assertNotIn("QUESTION", out)
+        self.assertIn("b200", out.split("slurm_submit arguments:")[1].splitlines()[0])
+
+    def test_declined_pair_is_not_asked_again(self):
+        self.call("env_audit")
+        self.call("config", env_declined=["main+main-new"], project_envs={"vision": "main"})
+        out = self.plan()
+        self.assertNotIn("QUESTION", out)
+        self.assertIn("Building one needs the user's approval", out)
+
+    def test_missing_package_is_not_suggested(self):
+        self.env("main-new", NEW, {"numpy": "2.1", "torch": "2.11"})
+        self.call("env_audit")
+        out = self.plan()
+        self.assertIn("Closest environment: main-new, but it lacks timm", out)
+        self.assertNotIn("Pair them", out)
+
+    def test_nothing_left_out_without_facts(self):
+        out = self.plan()
+        self.assertIn("Not audited yet", out)
+        self.assertIn("b200", out.split("slurm_submit arguments:")[1].splitlines()[0])
+
+    def test_unknown_support_is_kept(self):
+        self.env("main", "", {"numpy": "1.26"})
+        self.call("env_audit")
+        out = self.plan()
+        self.assertIn("Kept, support unknown: b200", out)
+
+    def test_user_can_keep_or_block(self):
+        self.call("env_audit")
+        self.call("config", gpu_choices={"j": {"b200": "allow", "a100": "block"}})
+        args = self.plan(name="j").split("slurm_submit arguments:")[1].splitlines()[0]
+        self.assertIn("b200", args)
+        self.assertNotIn("a100", args)
+
+    def test_same_env(self):
+        self.call("env_audit")
+        self.call("config", env_groups={"main": ["main", "main-new"]}, project_envs={"vision": "main"})
+        self.assertIn("source scripts/pick-env.sh main-new\n", self.plan(same_env=True) + "\n")
+
+    def test_submit_warns_from_the_script_itself(self):
+        self.call("env_audit")
+        self.pair()  # approved, but the script still activates only main
+        args = dict(script="train.sbatch", remote_dir=str(self.proj), gres="gpu:1", partition="gpu")
+        self.assertIn("may land on b200", self.call("submit", **args))
+        self.assertNotIn("Warning", self.call("submit", **args, constraint="a100|a6000", allow_duplicate=True))
+        script(self.proj / "train.sbatch", "#!/bin/bash\nsource scripts/pick-env.sh main main-new\n")
+        self.assertNotIn("Warning", self.call("submit", **args, allow_duplicate=True))
+
+    def test_settings_merge_and_reject_shell(self):
+        self.call("config", project_envs={"a": "x"})
+        self.call("config", project_envs={"b": "y"})
+        self.assertEqual(mcp.load_config()["project_envs"], {"a": "x", "b": "y"})
+        for bad in ("x;rm", "$(id)", "-n"):
+            with self.assertRaises(mcp.ClusterError):
+                self.call("config", env_groups={"g": [bad]})
+
+
+class PickEnv(Case):
+    def job(self, gpus, args, body="", job="42000", **env):
+        if gpus is None:
+            script(self.d / "bin" / "nvidia-smi", "#!/bin/bash\nexit 9\n")
+        else:
+            script(self.d / "bin" / "nvidia-smi", "#!/bin/bash\nprintf '%s\\n' " + " ".join(f"'{g}'" for g in gpus) + "\n")
+        text = f'set -euo pipefail\n{body}\nsource "{PICK}" {args}\necho "RUNNING in $CONDA_DEFAULT_ENV"\n'
+        r = subprocess.run(["bash", "-c", text], capture_output=True, text=True, env={**os.environ, "SLURM_JOB_ID": job, **env})
+        return r.returncode, r.stdout + r.stderr
+
+    A6000, B200, PRO = "8.6, NVIDIA RTX A6000", "10.0, NVIDIA B200", "12.0, NVIDIA RTX PRO 6000"
+
+    def test_picks_by_gpu(self):
+        for audited in (False, True):  # without the facts file, each environment is checked live
+            if audited:
+                self.call("env_audit")
+            for gpu, want in ((self.A6000, "main"), (self.B200, "main-new"), (self.PRO, "main-new")):
+                rc, out = self.job([gpu], "main main-new")
+                self.assertEqual((rc, f"RUNNING in {want}\n" in out), (0, True), (audited, gpu, out))
+            rc, out = self.job([self.A6000, self.B200], "main main-new")
+            self.assertIn("RUNNING in main-new\n", out)
+
+    def test_stops_when_nothing_fits(self):
+        self.call("env_audit")
+        rc, out = self.job([self.PRO], "main")
+        self.assertEqual(rc, 1)
+        self.assertIn("no environment supports this GPU: NVIDIA RTX PRO 6000 (sm_120); tried: main=no", out)
+        self.assertNotIn("RUNNING", out)
+
+    def test_missing_env_stops(self):
+        rc, out = self.job(None, "nope")
+        self.assertEqual((rc, "could not activate" in out, "RUNNING" in out), (1, True, False), out)
+
+    def test_unknown_only_as_a_last_resort(self):
+        self.env("mystery", "", {})
+        self.call("env_audit")
+        self.assertIn("RUNNING in main\n", self.job([self.A6000], "mystery main")[1])
+        self.assertIn("RUNNING in mystery\n", self.job([self.PRO], "mystery main")[1])
+
+    def test_no_gpu_and_old_rules(self):
+        self.assertIn("RUNNING in main\n", self.job(None, "main main-new")[1])
+        for gpu, want in ((self.A6000, "main"), (self.B200, "main-new")):
+            self.assertIn(f"RUNNING in {want}\n", self.job([gpu], '"10.0:main-new" "main"')[1])
+
+    def test_completed_job_becomes_verified(self):
+        self.call("env_audit")
+        self.job([self.A6000], "main main-new", job="42000")  # COMPLETED on an a6000 in the fake accounting
+        self.job([self.B200], "main main-new", job="40991")  # FAILED there
+        self.plan()
+        self.pair()
+        self.plan()
+        ev = mcp.load_facts(mcp.load_config())["evidence"]
+        self.assertEqual(ev, {"main": {"8.6": {"ok": True, "job": "42000"}}})
+        self.assertIn("a6000 (verified)", self.call("env_audit", action="show"))
+
+    def test_kernel_failure_counts_against_the_env(self):
+        self.call("env_audit")
+        out = self.job([self.B200], "main main-new", job="7")[1]
+        line = next(l for l in out.splitlines() if l.startswith("pick-env: GPU"))
+        mcp.note_failure(mcp.load_config(), line, "7")
+        self.assertEqual(mcp.env_support("main-new", "10.0", mcp.load_facts(mcp.load_config()))[0], "no")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -16,6 +16,12 @@ Everything runs with the Python standard library; there is nothing to install. T
 claude --plugin-dir .
 ```
 
+Run the tests (they use a fake Slurm and fake conda environments):
+
+```bash
+for t in tests/test_*.py; do python3 "$t" || break; done
+```
+
 Check the plugin manifests:
 
 ```bash

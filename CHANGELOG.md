@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.17.0] - 2026-12-23
+### Added
+- `slurm_env_audit`: which conda environment supports which GPU type, from the GPU architectures its PyTorch was compiled for. It runs on the login node, submits no job and changes no environment. Results are "inferred" until a job completes on that GPU, then "verified". The only setup is `env_setup`.
+- Environment groups (`env_groups`, `project_envs`, `env_declined`). When a project's environment doesn't support a GPU type and another one with the same Python and packages does, `slurm_plan` asks once whether to pair them. Groups are shared by all projects; facts are kept per cluster.
+- `slurm_plan` prints the environment line for the batch script, and takes `envs` and `same_env` (keep every task in one environment, for runs that are compared with each other). `gpu_cap` names the compute capability of GPU types the built-in table lacks.
+- `tests/test_envs.py` and a fake Slurm in `tests/fakeslurm`.
+### Changed
+- `pick-env.sh` takes a list of environments (`source scripts/pick-env.sh main main-cu128`) and activates the first one that supports the GPU the job got. If none does, it stops the job with a clear message before any code runs. Scripts with `"10.0:env"` rules keep working.
+- The launcher replaces the script's `conda activate` line with `pick-env.sh` and commits it as a launch change.
+- If the user can't be asked, the launcher uses only what was already approved and reports the open question.
+### Fixed
+- `slurm_plan`, `slurm_submit` and `slurm_availability` accepted a GPU type when any probed environment worked there, even one the job doesn't use. They now check the project's own environments. In a real sweep, a task landed on a GPU its environment didn't support and failed after 21 seconds.
+- `pick-env.sh` ended the job under `set -o pipefail` when `nvidia-smi` was missing, and needed `conda init` even when `conda` was on `PATH`.
+
 ## [0.16.3] - 2026-12-23
 ### Changed
 - `raw_sbatch` and `raw_scancel` take `redirect` (default) or `passthrough`; the old value `allow` is renamed. `slurm_config` still accepts `allow` and saves it as `passthrough`. A config file edited by hand that still says `allow` is treated as `redirect`, the safer setting, until you change it.
