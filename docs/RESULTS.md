@@ -71,6 +71,61 @@ Same sweep and prompt, about a day later, with three planner changes:
 
 The relaunch ran on A100s, which bill about 3× an A6000, so the whole sweep billed slightly more than the run without slurm-kit. The ten tasks that ran first time cost 463 SU, against 814 without slurm-kit.
 
+## Third run: slurm-kit 0.13
+
+Same sweep and prompt, with per-task sizing and the node-memory fixes from 0.12.
+
+| | slurm-kit 0.13, first try (10 tasks) + relaunch of 2 tasks |
+|---|---|
+| Tasks completed | 12/12 |
+| Request per task | 1 CPU; 12G, 23G or 33G |
+| GPU types | A40, A6000 |
+| Memory efficiency, median | 61% |
+| Memory used / requested, GB-hours | 53% of 118 |
+| CPU efficiency, median | 91% |
+| Core-hours requested | 4.4 |
+| Largest peak RAM / GPU memory | 17.9G / 41.1G |
+| Median task runtime / queue wait | 16.1 min / 4.0 min |
+| Service units | 738 |
+
+**What went wrong, and the cost outside the 738 SU:**
+- **The main session overrode the launcher (about 290 SU).** The launcher submitted the planned per-task jobs. The main session then cancelled them, resubmitted the sweep at 40G and 5 CPUs, and let it run on B200s, where the environment fails with `named symbol not found`. Six tasks failed before the runs were stopped.
+- **Two tasks timed out (about 150 SU).** They ran on 1 CPU and hit the 30-minute limit. Past runs at 1 CPU took 2.2× as long as runs with more CPUs, even though the CPU wasn't fully busy.
+- **The relaunch of those two tasks used one size for both (33G).** That lowered memory efficiency from about 70% to 61%. One of them also lost 28 minutes to a node failure; Slurm requeued it automatically.
+
+**What changed in response:**
+- 0.13.1: the environment check recognizes the B200 failure, and the slurm-launch skill passes the launcher's result on without resizing, cancelling or resubmitting.
+- 0.13.2: `slurm_cancel` refuses to cancel jobs slurm-kit submitted unless the user asked for it, and a hook blocks a raw `scancel` of them.
+- 0.14: `slurm_submit` refuses after repeated fast failures of the same job (`max_fast_failures`, default 2, 0 turns it off). GPU types are never excluded automatically; the plan asks "GPU type X keeps failing. Do you want to block it?"
+- 0.14.1: tasks that ran much slower at a lower CPU count get more CPUs, and time limits come from runs at the same CPU count.
+- 0.15: a relaunch of some tasks of an array is sized per task.
+
+## Replay: 90 days of real jobs
+
+One sweep is one example, so `slurm_replay` re-sizes every finished job in your accounting history as slurm-kit would have, using only earlier runs of the same command (same script, arguments and environment variables). A job "would fail" if its measured peak memory, GPU memory or run time is above what slurm-kit would have requested.
+
+On 90 days of one user's history: 907 finished jobs with at least 3 earlier runs of the same command, across 59 job names. Another 1,081 jobs had no earlier run of their command; slurm-kit smoke-tests those, so they aren't counted. Of all jobs in the period, 2.8% actually failed.
+
+| | As submitted | slurm-kit sizing |
+|---|---|---|
+| Memory efficiency | 13% | 49% |
+| Memory requested (GB-hours) | 29,554 | 17,120 (−42%) |
+| CPU efficiency | 22% | 53% |
+| Core-hours requested | 4,775 | 1,661 (−65%) |
+| Would run out of memory | | 5.2% |
+| Would run out of time | | 1.0% |
+| Would run out of GPU memory | | 4.7% |
+
+CPU efficiency is lower here than in the sweep (53% against 91%) because it is a different measure: one single-threaded sweep there, and 907 jobs of every kind here.
+
+**Why memory and GPU failures don't reach 1%.** The failures are concentrated: 16 submissions account for the memory failures and 8 for the GPU ones. Most are array tasks that needed far more than any earlier run of the same command, even the largest task of the whole array; at the 99th percentile the jump was 21×. That is a code or data change, and a larger margin only wastes memory: tripling every request still left 2.4% failing, at 30% memory efficiency.
+
+**What 0.16 does about it:**
+- Each job is stamped with the git commit it ran. When the code changed since the last measured run, the launcher smoke-tests first.
+- A job that runs out of memory, GPU memory or time is retried once, with twice the memory, the next GPU size up or more time.
+
+On the replay, one retry brings final failures to 2.6% (memory) and 1.7% (GPU memory), at about 6% extra compute for the failed first tries. The commit check can't be scored on past jobs, which carry no commit stamp.
+
 ## Token use (synthetic tasks)
 
 Twelve runs per arm on a fake cluster (both arms saw the same nodes, queue and history). There were four tasks:
