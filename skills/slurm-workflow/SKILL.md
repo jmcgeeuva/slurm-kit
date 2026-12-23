@@ -22,7 +22,7 @@ If `slurm_check` fails to connect: ssh must work without a password prompt (a ke
 3. **Scratch is purged.** Copy results worth keeping off scratch (`rsync`/`scp`) once a run finishes.
 4. **Size every launch from measurements.** Call `slurm_plan` before `slurm_submit`; don't guess `--mem`, `--cpus-per-task`, `--time` or a GPU type. With nothing measured, smoke-test first (`slurm-launch`).
 5. **No heavy compute on the login node.** Anything beyond light commands (git, ls, squeue, tail, du) goes through `sbatch`. Smoke tests too: submit them with a short time limit, or use `srun`/`salloc` on a compute node.
-6. **Cancel by job id only, and only when the user asks.** `slurm_cancel` takes explicit ids, never `scancel -u $USER`. Jobs slurm-kit submitted are tagged, and `slurm_cancel` refuses them unless you pass `user_request` with the user's own words asking for the cancel. If a launch looks wrong, tell the user; don't cancel and resubmit it yourself. Raw `scancel` in the shell is redirected to `slurm_cancel` (`raw_scancel: allow` turns that off).
+6. **Cancel by job id only, and only when the user asks.** `slurm_cancel` takes explicit ids, never `scancel -u $USER`. Jobs slurm-kit submitted are tagged, and `slurm_cancel` refuses them unless you pass `user_request` with the user's own words asking for the cancel. If a launch looks wrong, tell the user; don't cancel and resubmit it yourself. Raw `scancel` in the shell is redirected to `slurm_cancel` (`raw_scancel: passthrough` turns that off).
 
 ## Typical loop
 

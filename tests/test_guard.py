@@ -48,12 +48,12 @@ print(f"blocked {len(BLOCK) - sum(m[0] == 'should block' for m in miss)}/{len(BL
 for kind, c in miss:
     print(f"  MISS ({kind}): {c}")
 
-# with raw_scancel: allow, cancelling by id passes, mass cancels are still blocked
+# with raw_scancel: passthrough, cancelling by id passes, mass cancels are still blocked
 import os, tempfile
 with tempfile.TemporaryDirectory() as d:
     cfgp = os.path.join(d, "config.json")
-    json.dump({"raw_scancel": "allow"}, open(cfgp, "w"))
+    json.dump({"raw_scancel": "passthrough"}, open(cfgp, "w"))
     os.environ["SLURM_KIT_CONFIG"] = cfgp  # the hook (a child process) reads this config
     bad = [c for c in REDIRECT if verdict(c) != "allow"] + [c for c in BLOCK[:5] if verdict(c) != "block"]
-    print(f"raw_scancel allow: {len(REDIRECT) + 5 - len(bad)}/{len(REDIRECT) + 5} as expected" + (f" MISS {bad}" if bad else ""))
+    print(f"raw_scancel passthrough: {len(REDIRECT) + 5 - len(bad)}/{len(REDIRECT) + 5} as expected" + (f" MISS {bad}" if bad else ""))
 sys.exit(1 if miss or bad else 0)

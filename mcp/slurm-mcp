@@ -26,7 +26,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "0.16.2"
+VERSION = "0.16.3"
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 HIGH, LOW = 0, 500000
 JOBID = re.compile(r"^\d+(?:_\d+)?$")
@@ -351,8 +351,10 @@ def t_config(args, cfg):
     if changes.get("gpu_scout") not in (None, "off", "on", "auto"):
         raise ClusterError("gpu_scout must be off, on or auto")
     for k in ("raw_sbatch", "raw_scancel"):
-        if changes.get(k) not in (None, "redirect", "allow"):
-            raise ClusterError(f"{k} must be redirect or allow")
+        if changes.get(k) == "allow":  # the value's name before 0.16.3
+            changes[k] = "passthrough"
+        if changes.get(k) not in (None, "redirect", "passthrough"):
+            raise ClusterError(f"{k} must be redirect or passthrough")
     for k in ("launcher_model", "triage_model"):
         if changes.get(k) not in (None,) + AGENT_MODELS:
             raise ClusterError(f"{k} must be one of: {', '.join(AGENT_MODELS)}")
@@ -2837,9 +2839,9 @@ TOOLS = {
                                         "(default 2; 0 turns the limit off)"},
                      gpu_choices={"type": "object", "description": "per job name, GPU types the user chose to block "
                                   "or allow, e.g. {\"train\": {\"b200\": \"block\"}}; merged into the saved choices"},
-                     raw_scancel={"type": "string", "enum": ["redirect", "allow"], "description": "redirect (default): "
-                                  "the safety hook sends raw scancel to slurm_cancel, which guards jobs slurm-kit launched; allow: let it through"},
-                     raw_sbatch={"type": "string", "enum": ["redirect", "allow"], "description": "redirect (default): the safety hook sends raw sbatch in the shell to slurm-launch; allow: let it through"},
+                     raw_scancel={"type": "string", "enum": ["redirect", "passthrough"], "description": "redirect (default): "
+                                  "the safety hook sends raw scancel to slurm_cancel, which guards jobs slurm-kit launched; passthrough: let it through"},
+                     raw_sbatch={"type": "string", "enum": ["redirect", "passthrough"], "description": "redirect (default): the safety hook sends raw sbatch in the shell to slurm-launch; passthrough: let it through"},
                      watch_auto_stop={"type": "boolean", "description": "repeated progress updates stop when all "
                                       "jobs have finished and pause while only pending jobs are left (default true); "
                                       "false keeps them running until you stop them"},

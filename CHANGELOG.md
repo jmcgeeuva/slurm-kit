@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.16.3] - 2026-12-23
+### Changed
+- `raw_sbatch` and `raw_scancel` take `redirect` (default) or `passthrough`; the old value `allow` is renamed. `slurm_config` still accepts `allow` and saves it as `passthrough`. A config file edited by hand that still says `allow` is treated as `redirect`, the safer setting, until you change it.
+### Added
+- `.skillspector-baseline.yaml`: the remaining SkillSpector findings (the server and tests running subprocesses, the bundled hook), each with the reason it was accepted. Scanners apply it only when asked (`--use-shipped-baseline`).
+
 ## [0.16.2] - 2026-12-23
 ### Changed
 - The `slurm-launcher` and `slurm-triage` agents list their tools. Triage gets read-only tools only, and neither agent has Bash.
