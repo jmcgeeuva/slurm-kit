@@ -8,6 +8,7 @@
 ### Changed
 - `slurm_plan` warns, with the package versions that differ, when tasks of an array could run in different environments, and the launcher keeps an array in one environment unless you say mixing is fine. The same evaluation scored two points differently in two real environments.
 ### Fixed
+- The server crashed at start on Python 3.9 to 3.11, although 3.9 is the stated minimum.
 - `max_su_per_hour` let a GPU type through when it also sat in a partition that lists no price.
 
 ## [0.17.0] - 2026-12-23

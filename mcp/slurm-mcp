@@ -313,7 +313,7 @@ def demo(cmd):
     if cmd.startswith("sacct") and "-j 4220" in cmd and "StdOut" in cmd:
         return "".join(f"4220{k}|vit-smoke|/scratch/demo/out/vision/logs/%x_%j.out\n" for k in (1, 2, 3))
     if cmd.startswith("sacct") and "ElapsedRaw" in cmd:
-        return "".join(f"{43000 + i}|{n}|2026-{m:02d}-1{i % 9}T09:00:00|{el}|billing={b},cpu=8,{"gres/gpu=1," if p == "gpu" else ""}mem=64G,node=1|{p}\n"
+        return "".join(f"{43000 + i}|{n}|2026-{m:02d}-1{i % 9}T09:00:00|{el}|billing={b},cpu=8,{'gres/gpu=1,' if p == 'gpu' else ''}mem=64G,node=1|{p}\n"
                        for i, (n, m, el, b, p) in enumerate(
                            [("vit-pretrain", 10, 86400, 520, "gpu"), ("vit-pretrain", 11, 72000, 520, "gpu"),
                             ("eval-suite", 11, 1800, 210, "gpu"), ("eval-suite", 12, 1700, 210, "gpu"),

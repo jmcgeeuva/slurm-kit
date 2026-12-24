@@ -28,11 +28,11 @@ agent > needs 2 GPUs ≥ 42G each, 6 CPUs, 84G RAM, 19:30 (from 3 past runs)
         submitted to all five; it starts on whichever frees up first. Job 42001.
 
 you   > eval-suite keeps emailing me "Memory Efficiency: 20%"
-agent > Across 8 runs its peak was 15.3G of 64G. Ask for --mem=18G and --cpus-per-task=2,
+agent > Across 8 runs its peak was 15.3G of 64G. Ask for --mem=18G and --cpus-per-task=1,
         and --time=00:30:00 instead of 3 hours. Shall I update the batch script?
 ```
 
-<sub>Tables and numbers are real tool output from the built-in demo cluster (the agent's wording is shortened). You can try it in one minute, see below.</sub>
+<sub>The queue, failure and memory answers use real tool output from the built-in demo cluster (shortened). The launch is an illustration. You can try it in one minute, see below.</sub>
 
 ## Why
 
@@ -43,7 +43,7 @@ Developing on a cluster means a lot of small chores between real work: checking 
 - **It sizes jobs from what they used.** `--mem`, `--cpus-per-task` and `--time` from every past run (array tasks included), not from one email, and the GPU type and count from measured GPU memory and your own queue waits.
 - **You never pick a GPU.** "Launch the finetune run" sizes it from past runs (or a short smoke test on the cluster), finds every GPU type big enough, reads what is free right now, and submits to all of them at once so it starts wherever it can.
 - **It submits the code you pushed.** `git pull --ff-only` before `sbatch`, no duplicate jobs, safe retry when the controller is busy, resumable chains past the time limit.
-- **It can't wreck the queue.** It cancels by job id only, and a safety hook blocks `scancel -u $USER` and `rm -rf` of a scratch or home folder, whatever tool the agent uses (tested on 32 commands it must block and 16 it must allow: `python3 tests/test_guard.py`).
+- **It can't wreck the queue.** It cancels by job id only, and a safety hook blocks `scancel -u $USER` and `rm -rf` of a scratch or home folder, whatever tool the agent uses (tested on 36 commands it must block and 12 it must allow: `python3 tests/test_guard.py`).
 
 ## Results
 
@@ -86,7 +86,7 @@ Four runs of one sweep: treat it as an example, not a benchmark.
 | **`slurm-rightsize`** | Turns "Memory Efficiency: 15%" into measured `--mem`, `--cpus-per-task` and `--time`, picks the GPU type that fits the measured GPU memory and starts soonest for you, and updates the batch script. |
 | **`slurm-chain`** | Training longer than the time limit as resumable `afterany` chains, with a check that the next link really resumed. |
 | **`slurm-priority`** | "Run the vision jobs first" reorders your own pending jobs with nice values. |
-| **`slurm-gpu-envs`** | Reads which GPUs each conda environment's PyTorch was compiled for, without submitting a job, and starts each job in one that supports the GPU it got (e.g. a CUDA 12.8 build on Blackwell), instead of excluding nodes. Asks once before pairing environments, and can build a missing one after you approve the exact commands. |
+| **`slurm-gpu-envs`** | Reads which GPUs each conda environment's PyTorch was compiled for, without submitting a job, and starts each job in one that supports the GPU it got (e.g. a CUDA 12.8 build on Blackwell), instead of excluding nodes. Scores can shift between environments, so it warns when an array's tasks could run in different ones. Asks once before pairing environments, and can build a missing one after you approve the exact commands. |
 | **`slurm-gpu-scout`** | Reads cluster-wide GPU load as totals only (never other users' names or jobs); used by every launch, and answers "where are GPUs free?". Can be switched off. |
 | **`gpu-node-doctor`** | For jobs that hang with no error: measure failure rates, bisect with tiny jobs, and draft a support ticket. |
 | **Safety hook** | Blocks mass cancels and deleting a whole scratch or home folder. |
@@ -154,7 +154,7 @@ Ask in plain words; the agent picks the tool.
 
 ## What the agent will and won't do
 
-It reads queue, accounting and log data for **your** jobs. It submits, cancels and reorders jobs only when you ask, cancels by explicit job id only, and never types passwords or one-time codes. To place launches it reads cluster-wide GPU load as totals only, never other users' names or jobs; `gpu_scout: "off"` turns that off. Nothing is sent anywhere except your cluster.
+It reads queue, accounting and log data for **your** jobs. It submits, cancels and reorders jobs only when you ask (a launch can include a smoke test and one retry of a failed task), cancels by explicit job id only, and never types passwords or one-time codes. To place launches it reads cluster-wide GPU load as totals only, never other users' names or jobs; `gpu_scout: "off"` turns that off. slurm-kit has no telemetry and contacts only your cluster, plus your own git remote when you ask it to push and the package indexes when you approve an environment build. What the tools return goes to your coding agent, like anything else it reads.
 
 ## Contributing
 
