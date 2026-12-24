@@ -10,12 +10,9 @@ Turn a request ("train this model for 50 epochs", "benchmark inference at batch 
 
 This skill writes the script and stops. If the user also wants it run, pass it to `slurm-launch` (it smoke-tests, plans and submits); don't call `slurm_submit` from here.
 
-## 1. Account first
+## 1. Setup first
 
-Call `slurm_config` with no arguments.
-
-- `host` is `demo`: say the plugin is on its built-in fake cluster and ask for the ssh alias (see `slurm-workflow`, "First run").
-- `account` is empty: most sites reject jobs without one, and a guessed account fails at submit time. Ask the user once which Slurm account (allocation) to charge. `slurm_check` lists the accounts they can charge: offer those as the choices (if there is exactly one, still confirm it rather than assuming). Save the answer with `slurm_config account: "<name>"` so no later script asks again, and continue. Never invent an account name.
+Call `slurm_config` with no arguments. If the reply contains `SETUP NEEDED`, ask the user those questions before anything else (a question card if the client has one; offer the choices it found). Save the answers with `slurm_config`; `slurm_check` finds likely ones once the host is set. Do this before reading code or writing anything: without a host the plan can't see the real partitions, accounts or environments, and a guessed account fails at submit time.
 
 Also note `out_root`, `env_setup` and `workdir`: the script uses them.
 
@@ -33,7 +30,7 @@ Read the entry point and its config before sizing anything. You are looking for:
 | Outputs | where it writes checkpoints and results | must go to `$SLURM_KIT_OUT` (scratch), not home |
 | Resume | `--resume`, checkpoint loading | long runs can chain (`slurm-chain`) |
 
-If the project already has a batch script for a similar run, read it: reuse its environment activation and conventions, and keep any comment about a size that failed ("at 32G, packed nodes ran out") because it records something measurements can't see.
+If the project already has a batch script for a similar run, read it: reuse its environment activation and conventions (if it activates nothing, that is a gap to fix, not a convention to copy), and keep any comment about a size that failed ("at 32G, packed nodes ran out") because it records something measurements can't see.
 
 Job shapes:
 
@@ -62,7 +59,7 @@ The script should:
 
 - carry every resource line from the plan: `--job-name`, `--account`, `--partition` (all fitting partitions, comma-separated), `--gres`, `--constraint` (when the plan gives one), `--cpus-per-task`, `--mem`, `--time`, `--array` when needed, and `--output`/`--error` under `<out_root>/<project>/logs/%x_%j.out` (`%x_%A_%a.out` for arrays);
 - open with a short **sizing comment**: each number and where it came from ("--mem 23G: peak 18.6G over 48 runs × 1.2"; "--cpus-per-task 5: num_workers=4 + main"). The next person (or the next launch) can then trust or update it;
-- `set -euo pipefail`; run `env_setup` and activate the project's environment (for a GPU job, copy `pick-env.sh` from `slurm-gpu-envs` into the project's `scripts/` and use the plan's `Activate line`, so the job starts in an environment that supports the GPU it gets);
+- `set -euo pipefail`; run `env_setup` and activate the project's environment (for a GPU job, copy `pick-env.sh` from `slurm-gpu-envs` into the project's `scripts/` and use the plan's `Activate line`, so the job starts in an environment that supports the GPU it gets). Never hand over a Python script without an environment line: if the plan has no `Activate line`, ask the user which environment the project uses, save it, and plan again;
 - set `OMP_NUM_THREADS`/`MKL_NUM_THREADS` to `$SLURM_CPUS_PER_TASK`, so libraries don't start more threads than the job was given;
 - print host, GPU model and memory, job id and array task at the start;
 - write outputs under `OUT="${SLURM_KIT_OUT:-<out_root>/<project>}"`, never home;

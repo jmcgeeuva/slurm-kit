@@ -46,9 +46,9 @@ If the cluster cannot reach GitHub, clone the repo somewhere you can, copy it ov
 
 ## 4. Point it at the local Slurm
 
-Start `claude` and ask:
+Start `claude` and ask anything about your jobs, or "set up slurm-kit": it asks for what it needs. You can also give it all at once:
 
-> set the Slurm host to local, my account is my_alloc, and check the connection
+> set the Slurm host to local, my account is my_alloc, outputs go to /scratch/$USER/out, and check the connection
 
 That writes `~/.config/slurm-kit/config.json` with `"host": "local"`. You can also write it yourself:
 
@@ -82,4 +82,4 @@ That is the only environment setup. On your first launch, slurm-kit works out wh
 |---|---|
 | `Slurm commands are not on PATH there` | Slurm is loaded by a module on your site: add `module load slurm` (or your site's name) to `~/.bashrc`. With `host: local`, commands run through `bash -lc`, so your login profile is read. |
 | The server does not start, or a `SyntaxError` mentions `:=` | `python3` on `PATH` is older than 3.9: see step 1. |
-| Tools still show the demo cluster | The config file was not found: check `SLURM_KIT_CONFIG` and `~/.config/slurm-kit/config.json`, or ask the agent to "show the Slurm config". |
+| Tools keep asking the setup questions | The config file was not found, or an answer is missing (say "none" for a setting you don't need): check `SLURM_KIT_CONFIG` and `~/.config/slurm-kit/config.json`, or ask the agent to "show the Slurm config". |

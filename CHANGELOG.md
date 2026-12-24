@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.19.0] - 2026-12-24
+### Changed
+- Nothing is preset on install. `host`, `account`, `out_root` and `env_setup` start empty, and the tools return the setup questions for the agent to ask instead of running. `slurm_check` offers the accounts, scratch folder and conda modules it finds. `"none"` is a valid answer for the account and `env_setup`.
+- The demo cluster is used only when you choose it. A config that says `demo` from an older version counts as not set up, because demo used to be saved as the default.
+- `slurm_plan` asks which environment a project uses even before the first audit.
+### Added
+- `slurm_submit` refuses a script that runs Python without activating an environment (`no_env: true` when the job needs none). In a real run, such a job failed after 5 seconds with `python: command not found`. It now pulls first and then checks the script the job will run.
+
 ## [0.18.0] - 2026-12-23
 ### Added
 - `slurm_env_build`: builds a conda environment for GPU types the project's environment can't run on. `plan` shows the packages and exact commands and changes nothing. `create` runs them only with your approval, under a new name. `collect` audits the result and pairs it if it supports the GPUs. It creates the environment next to the one it is based on, because conda's default can be a scratch folder that gets purged. It takes only the packages your project imports, with the versions Python really loads (conda and pip can leave conflicting records), prefers a PyTorch build already seen to support those GPUs in one of your environments, and names what it leaves out (packages compiled against PyTorch, or installed from git or a URL). Existing environments are never changed.

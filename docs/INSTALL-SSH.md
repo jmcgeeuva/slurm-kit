@@ -23,7 +23,7 @@ Host mycluster          ◀────────   {"host": "mycluster", ...}
     User your_cluster_username
 ```
 
-- **First use:** the agent sees the config is still on the demo cluster, asks for your alias, saves it and runs a connection check (step 4 below).
+- **First use:** nothing is set yet, so the agent asks for your alias, checks the connection, then asks for your account, output folder and conda line, with the choices it found (step 4 below).
 - **Later:** say "set the Slurm host to othercluster", or edit the file.
 - **No alias:** a full `user@hostname` address also works as `host`, since ssh accepts it, but an alias keeps the user name and key in one place.
 - **Several clusters:** keep one config file per cluster and choose it with `SLURM_KIT_CONFIG` ([CONFIG.md](CONFIG.md#several-clusters)).
@@ -77,7 +77,7 @@ The laptop needs Python 3.9+ as `python3` (macOS ships one with the Xcode comman
 
 ## 4. Point it at your cluster
 
-Start `claude` and ask:
+Start `claude` and ask anything about your jobs, or "set up slurm-kit": it asks for what it needs. You can also give it all at once:
 
 > set the Slurm host to mycluster, my account is my_alloc, outputs go to /scratch/$USER/out, and check the connection
 

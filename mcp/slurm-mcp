@@ -10,8 +10,8 @@ Config (first found wins):
   {"host": "mycluster", "account": "my_alloc", "out_root": "/scratch/$USER/out",
    "workdir": "~/workdir"}
 host is an ssh alias from ~/.ssh/config, "local" to run on this machine, or
-"demo" for a built-in fake cluster. With no config file the server starts in demo mode.
-Use the slurm_config tool to set it from the agent.
+"demo" for a built-in fake cluster. Nothing is set on install: until the user has answered, the tools
+return the setup questions instead of running (see SETUP). Use the slurm_config tool to save the answers.
 """
 import ast
 import json
@@ -19,6 +19,7 @@ from datetime import datetime
 import os
 import re
 import shlex
+import shutil
 import statistics
 import subprocess
 import sys
@@ -27,7 +28,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.18.0"
+VERSION = "0.19.0"
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 HIGH, LOW = 0, 500000
 JOBID = re.compile(r"^\d+(?:_\d+)?$")
@@ -47,11 +48,63 @@ def config_path():
 
 def load_config():
     p = config_path()
-    cfg = {"host": "demo", "account": "", "out_root": "/scratch/$USER/out", "workdir": "~/workdir",
+    cfg = {"host": "", "account": "", "out_root": "", "workdir": "~/workdir",
            "gpu_scout": "on", "env_setup": "", "envs": [], "launcher_model": "haiku", "triage_model": "haiku"}
     if p.is_file():
         cfg.update(json.loads(p.read_text()))
+    if cfg["host"] == "demo" and not cfg.get("demo"):
+        cfg["host"] = ""  # before 0.19.0 demo was the default and got saved without anyone choosing it
     return cfg
+
+
+# ---------------------------------------------------------------- first-run setup
+
+# what only the user can answer; an empty value means "not asked yet", "none" is an answer
+SETUP = {
+    "host": "Where does Slurm run? The ssh name of the cluster (what the user types after `ssh`), \"local\" if this machine has the Slurm commands, or "
+            "\"demo\" to try a built-in fake cluster.",
+    "account": "Which Slurm account (allocation) should jobs charge? \"none\" if the site doesn't use accounts.",
+    "out_root": "Which folder on the cluster should job output go to? Usually on scratch, e.g. /scratch/$USER/out.",
+    "env_setup": "Which shell line makes `conda activate` work in a batch job there, e.g. \"module load miniforge\"? "
+                 "\"none\" if nothing is needed or you don't use conda.",
+}
+NEEDS_ALL = {"slurm_plan", "slurm_submit", "slurm_env_audit", "slurm_env_build", "slurm_env_probe"}
+NEEDS_NOTHING = {"slurm_config", "slurm_git_push"}
+
+
+def unanswered(cfg):
+    if cfg["host"] == "demo":
+        return []
+    return [k for k in SETUP if not str(cfg.get(k) or "").strip()]
+
+
+def usable(cfg):
+    """The config the tools work with: "none" answers become empty, and the demo cluster gets its own output folder."""
+    res = {**cfg, **{k: "" for k in ("account", "env_setup") if str(cfg.get(k)).strip().lower() == "none"}}
+    if cfg["host"] == "demo":
+        res["out_root"] = cfg.get("out_root") or "/scratch/$USER/out"
+    return res
+
+
+def setup_questions(cfg, found=None):
+    """What the agent must ask the user before going on. found: {setting: [choices seen on the cluster]}."""
+    todo, found = unanswered(cfg), dict(found or {})
+    if "host" in todo:
+        found["host"] = ["local (this machine has the Slurm commands)"] if shutil.which("sbatch") else []
+    out = ["SETUP NEEDED: slurm-kit isn't set up yet. QUESTIONS FOR THE USER (ask them now, with your question tool if you "
+           "have one; don't guess, don't pick demo for them, and don't work around this with ssh, sbatch or another tool):"]
+    for i, k in enumerate(todo, 1):
+        out.append(f"{i}. {k}: {SETUP[k]}" + (f" Found: {', '.join(found[k])}." if found.get(k) else ""))
+    out.append("Save the answers with slurm_config, then " + (
+        "run slurm_check: it tests the connection and finds likely answers to the other questions. Then " if "host" in todo else "") +
+        "continue with what the user asked. If you can't ask the user (a background agent), stop and return these questions.")
+    return "\n".join(out)
+
+
+def setup_gate(name, cfg):
+    todo = unanswered(cfg)
+    if name not in NEEDS_NOTHING and ("host" in todo or (todo and name in NEEDS_ALL)):
+        raise ClusterError(setup_questions(cfg))
 
 
 # ---------------------------------------------------------------- transport
@@ -401,12 +454,35 @@ def t_config(args, cfg):
     merge_env_settings(changes, cfg)
     if "max_fast_failures" in changes:
         changes["max_fast_failures"] = max(0, int(changes["max_fast_failures"]))
+    if str(changes.get("out_root", "")).startswith("~"):
+        raise ClusterError("write out_root with $HOME or $USER, not ~: it is used inside quotes")
+    if "host" in changes:
+        cfg.pop("demo", None)
+        if changes["host"] == "demo":
+            cfg["demo"] = True  # chosen, not a leftover default
     if changes:
         cfg.update(changes)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(cfg, indent=2) + "\n")
     note = " (demo mode: a built-in fake cluster; set host to use a real one)" if cfg["host"] == "demo" else ""
+    if unanswered(cfg):
+        note = "\n\n" + setup_questions(cfg)
     return f"Config file: {p}\n" + json.dumps(cfg, indent=2) + note
+
+
+def find_answers(cfg):
+    """Likely answers to the open setup questions, read from the cluster."""
+    try:
+        out = run('for d in "$SCRATCH" "/scratch/$USER"; do [ -n "$d" ] && [ -d "$d" ] && [ -w "$d" ] && echo "DIR $d/out"; done; '
+                  'command -v conda >/dev/null 2>&1 && echo HASCONDA; '
+                  "{ module -t avail 2>&1 | grep -iE '^(miniforge|mambaforge|miniconda|anaconda|conda)' | sed 's/^/MOD /'; } 2>/dev/null; true",
+                  cfg, timeout=45)
+    except ClusterError:
+        return {}
+    lines = [l.strip() for l in out.splitlines()]
+    mods = dict.fromkeys(re.split(r"[/(\s]", l[4:])[0] for l in lines if l.startswith("MOD "))
+    return {"out_root": list(dict.fromkeys(l[4:] for l in lines if l.startswith("DIR "))),
+            "env_setup": (["none (conda is already on PATH)"] if "HASCONDA" in lines else []) + [f"module load {m}" for m in mods if m]}
 
 
 def t_check(args, cfg):
@@ -419,7 +495,10 @@ def t_check(args, cfg):
     res = "Connected: " + head.strip()
     if accts:
         res += "\nAccounts you can charge: " + ", ".join(accts)
-        res += f" (config account: {cfg['account']})" if cfg.get("account") else " (none set: save one with slurm_config account)"
+        res += f" (config account: {cfg['account']})" if cfg.get("account") else ""
+    raw = load_config()
+    if unanswered(raw):
+        res += "\n\n" + setup_questions(raw, {**find_answers(cfg), "account": accts})
     return res
 
 
@@ -943,6 +1022,20 @@ def script_envs(text):
     return how, envs
 
 
+# a line that chooses an environment some way other than `conda activate`, or that may do so in another file
+OWN_ENV = re.compile(r"pick-env\.sh|\b(?:conda|mamba|micromamba|uv|poetry|pipenv|pixi)\s+run\b|\bactivate\b|(?:^|[;&|]\s*)(?:source|\.)\s+\S|"
+                     r"\b(?:module|ml)\s+(?:load\s+|add\s+)?\S*(?:python|torch|tensorflow|jax)|\b(?:apptainer|singularity|docker|podman|enroot)\b|"
+                     r"--container-image|(?:^|[\s;])PATH=", re.I)
+RUNS_PYTHON = re.compile(r"(?<![\w./\-\"'$])(?:python[\d.]*|torchrun|deepspeed|accelerate\s+launch)\s+[\w./\-$\"]")
+
+
+def lacks_env(text):
+    """True when a batch script runs Python by name without choosing an environment first."""
+    lines = [l.strip() for l in text.splitlines()]
+    lines = [l for l in lines if l and not l.startswith(("#", "echo "))]
+    return not any(OWN_ENV.search(l) for l in lines) and any(RUNS_PYTHON.search(l) for l in lines)
+
+
 def read_script(args, cfg):
     if not args.get("script"):
         return ""
@@ -1025,8 +1118,9 @@ def plan_env_lines(penv, left_out, unknown, good, facts, cfg, args):
                    "(no job needed), then plan again.")
     if not envs:
         out.append("The project's environments aren't known: pass envs, or script and remote_dir. No GPU type is left out for it.")
-        if facts["envs"] and proj and not penv["saved"]:
-            out.append(f"QUESTION FOR THE USER: which conda environments does {proj} use? (Audited: {some(sorted(facts['envs']), 12)}.) "
+        if proj and not penv["saved"]:
+            seen = f" (Audited: {some(sorted(facts['envs']), 12)}.)" if facts["envs"] else ""
+            out.append(f"QUESTION FOR THE USER: which conda environments does {proj} use?{seen} "
                        "Save it with slurm_config env_groups and project_envs, then plan again.")
         return out
     out.append(f"Activate line (from {penv['from']}): source scripts/pick-env.sh {' '.join(envs)}")
@@ -1341,13 +1435,20 @@ def t_submit(args, cfg):
         if dup:
             raise ClusterError(f"a job named {name} is already queued or running ({', '.join(dup)}). "
                                "Pass allow_duplicate: true if a second copy is intended.")
+    if args.get("git_pull", True):  # first, so the check below reads the script the job will run
+        run(cd_cmd(rdir) + " && { ! git rev-parse --git-dir >/dev/null 2>&1 || git pull --ff-only; }", cfg, timeout=180)
+    if not args.get("no_env") and lacks_env(read_script(args, cfg)):
+        raise ClusterError(
+            f"Refused: {script} runs Python but never activates an environment, so the job would fail with \"python: command not "
+            "found\" or a missing package. That earlier scripts of the project do the same is no reason to skip it: they relied on "
+            "whatever was active in the shell that submitted them. slurm_plan with script and remote_dir gives the activate line, "
+            "or the question to ask the user when the project's environment isn't known. Pass no_env: true only if the user says "
+            "this job needs no environment.")
     pre = [cd_cmd(rdir)]
     if cfg.get("env_setup"):
         # sbatch exports the submitting shell (--export=ALL); a non-interactive ssh shell often lacks the
         # module/conda setup an interactive login has, and scripts that `source activate` then fail at once
         pre.append(f"{{ {cfg['env_setup']} ; }} >/dev/null 2>&1")
-    if args.get("git_pull", True):
-        pre.append("{ ! git rev-parse --git-dir >/dev/null 2>&1 || git pull --ff-only; }")
     sb = ["sbatch", "--parsable"]
     if cfg.get("account"):
         sb.append(f"--account={shlex.quote(cfg['account'])}")
@@ -3686,7 +3787,9 @@ S = lambda **p: {"type": "object", "properties": p}
 TOOLS = {
     "slurm_config": (t_config, "Show or set settings: host (ssh alias, 'local' or 'demo'), account, out_root (where "
                      "job output goes), workdir (where project repos live), gpu_scout (off/on/auto), env_setup (shell "
-                     "line that makes `conda activate` work in a job) and envs (conda environments to probe).",
+                     "line that makes `conda activate` work in a job) and envs (conda environments to probe). Host, account, "
+                     "out_root and env_setup are empty until the user answers: ask, never guess; \"none\" is a valid "
+                     "answer for account and env_setup.",
                      S(host={"type": "string"}, account={"type": "string"},
                        out_root={"type": "string"}, workdir={"type": "string"},
                        gpu_scout={"type": "string", "enum": ["off", "on", "auto"]}, env_setup={"type": "string"},
@@ -3753,12 +3856,15 @@ TOOLS = {
                      "runs the code you pushed), routes output to out_root/<project>/logs, refuses a second copy of a job "
                      "name already queued unless allow_duplicate, retries safely when Slurm is busy, and with chain: N "
                      "submits N links joined by afterany for runs longer than the time limit. Takes array and export (env vars) for job arrays and sweeps. Warns (never excludes nodes) "
-                     "when the job could land on a GPU type with no working environment.",
+                     "when the job could land on a GPU type with no working environment. Refuses a script that runs Python "
+                     "without activating an environment.",
                      {**S(user_request={"type": "string", "description": "the user's own words asking to submit "
                                          "even though recent submissions of this job failed fast"},
                           retry_of={"type": "string", "description": "the failed job this submission retries; a job "
                                     "that was itself a retry is refused without user_request (one automatic retry)"},
                           script={"type": "string"}, remote_dir={"type": "string"},
+                          no_env={"type": "boolean", "description": "submit a Python script that activates no "
+                                  "environment; only when the user says the job needs none"},
                           script_args={"type": "array", "items": {"type": "string"}},
                           partition={"type": "string"}, gres={"type": "string", "description": "e.g. gpu:a100:1"},
                           time={"type": "string"}, constraint={"type": "string"}, job_name={"type": "string"},
@@ -3907,9 +4013,14 @@ def handle(msg):
         return None  # notification
     if method == "initialize":
         want = (msg.get("params") or {}).get("protocolVersion")
-        return {"protocolVersion": want if want in PROTOCOLS else PROTOCOLS[0],
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "slurm-mcp", "version": VERSION}}
+        res = {"protocolVersion": want if want in PROTOCOLS else PROTOCOLS[0],
+               "capabilities": {"tools": {}},
+               "serverInfo": {"name": "slurm-mcp", "version": VERSION}}
+        if unanswered(load_config()):
+            res["instructions"] = ("slurm-kit is not set up yet. The first time the user asks for anything about Slurm, the cluster "
+                                   "or a batch script, call slurm_config first and ask the user the setup questions it returns, "
+                                   "before writing a script or running anything on the cluster.")
+        return res
     if method == "ping":
         return {}
     if method == "tools/list":
@@ -3920,7 +4031,9 @@ def handle(msg):
         if name not in TOOLS:
             raise LookupError(f"unknown tool {name}")
         try:
-            text = TOOLS[name][0](p.get("arguments") or {}, load_config())
+            cfg = load_config()
+            setup_gate(name, cfg)
+            text = TOOLS[name][0](p.get("arguments") or {}, cfg if name == "slurm_config" else usable(cfg))
             return {"content": [{"type": "text", "text": text}], "isError": False}
         except (ClusterError, KeyError, ValueError) as e:
             return {"content": [{"type": "text", "text": f"Error: {e}"}], "isError": True}

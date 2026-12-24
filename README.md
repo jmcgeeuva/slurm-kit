@@ -93,7 +93,7 @@ Four runs of one sweep: treat it as an example, not a benchmark.
 
 ## Try it in one minute, no cluster needed
 
-With no config file, the server runs a small **demo cluster**. Clone the repo and start Claude Code with it:
+slurm-kit has a small built-in **demo cluster**. Clone the repo and start Claude Code with it:
 
 ```bash
 git clone https://github.com/jmcgeeuva/slurm-kit.git
@@ -103,7 +103,7 @@ git clone https://github.com/jmcgeeuva/slurm-kit.git
 claude --plugin-dir ./slurm-kit
 ```
 
-Then ask "what's in my queue?", "how are my runs doing?" or "anything wrong with my jobs?".
+Say "use the slurm-kit demo cluster", then ask "what's in my queue?", "how are my runs doing?" or "anything wrong with my jobs?".
 
 ## Install
 
@@ -126,7 +126,7 @@ claude plugin marketplace add jmcgeeuva/slurm-kit
 claude plugin install slurm-kit@slurm-kit
 ```
 
-Then tell the agent where your cluster is ("set the Slurm host to local", or "...to mycluster") and ask it to check the connection. Every setting is explained in **[Configuration](docs/CONFIG.md)**.
+Then start a new session and ask about your jobs. Nothing is preset, so the agent first asks where your cluster is, which account to charge, where output goes and how conda is loaded, and offers the choices it finds. Every setting is explained in **[Configuration](docs/CONFIG.md)**.
 
 Other Agent Plugins clients read `plugin.json`, `skills/`, `mcp.json` and `hooks.json` from this repo directly; see the [compatible clients](https://agent-plugins.org/compatible-clients) list for how each one installs a plugin.
 

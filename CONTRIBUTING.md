@@ -10,7 +10,7 @@ For a bigger change, open an issue first so we can agree on the approach.
 
 ## Developing
 
-Everything runs with the Python standard library; there is nothing to install. Try changes against the demo cluster:
+Everything runs with the Python standard library; there is nothing to install. Try changes against the demo cluster (start Claude Code, then say "use the slurm-kit demo cluster"):
 
 ```bash
 claude --plugin-dir .

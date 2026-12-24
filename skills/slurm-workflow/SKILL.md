@@ -2,7 +2,7 @@
 name: slurm-workflow
 description: Safe day-to-day workflow for running research jobs on a Slurm HPC cluster, from a laptop over ssh or on the cluster itself - git-based code sync, submitting with sbatch, routing outputs to scratch, monitoring and retrieving results. Use whenever the work involves a Slurm cluster, sbatch/squeue/scancel, an HPC login node, or launching, checking or cancelling cluster jobs.
 license: MIT
-compatibility: Needs ssh access to a Slurm cluster (or run on it), or uses the slurm MCP server in this plugin. Demo mode works with no cluster.
+compatibility: Needs ssh access to a Slurm cluster (or run on it), or uses the slurm MCP server in this plugin. The demo cluster (host demo) works with no cluster.
 ---
 
 # Slurm workflow
@@ -11,7 +11,7 @@ Use the `slurm` MCP tools from this plugin (`slurm_queue`, `slurm_submit`, `slur
 
 ## First run
 
-Call `slurm_config` with no arguments. If `host` is `demo`, the server is using a built-in fake cluster: tell the user, and ask for the ssh alias of their cluster (the `Host` name in `~/.ssh/config`) and, if their site needs one, the Slurm account. Save them with `slurm_config`, then run `slurm_check`.
+Nothing is set on install. Call `slurm_config` with no arguments. If the reply contains `SETUP NEEDED`, ask the user those questions before anything else (a question card if the client has one; offer the choices it found). Ask for the host first, save it with `slurm_config`, and run `slurm_check`: it tests the connection and finds likely answers for the account, the output folder and `env_setup`. Ask those next, in one go, and save them; `"none"` is a valid answer for the account and `env_setup`. Never guess an answer, choose `demo` for the user, or reach the cluster some other way because setup isn't finished.
 
 If `slurm_check` fails to connect: ssh must work without a password prompt (a key, plus `ControlMaster auto` / `ControlPersist` if the site uses two-factor login). If the site requires a VPN, it must be up. Never type a password or a one-time code for the user; ask them to open the connection themselves.
 
