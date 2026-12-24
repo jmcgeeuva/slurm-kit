@@ -20,8 +20,8 @@ NEW = "sm_75 sm_80 sm_86 sm_90 sm_100 sm_120"
 CONDA = r'''#!/bin/bash
 if [ "$1" = create ]; then
   [ -f "$FAKE_CONDA/create_fails" ] && { echo "CondaHTTPError"; exit 1; }
-  cp -R "$FAKE_CONDA/template" "$FAKE_CONDA/envs/$4"; echo "$*" >> "$FAKE_CONDA/calls"
-  sed -i.bak "s#\"envs\": \[#&\"$FAKE_CONDA/envs/$4\", #" "$FAKE_CONDA/info.json"
+  cp -R "$FAKE_CONDA/template" "$FAKE_CONDA/envs/${4##*/}"; echo "$*" >> "$FAKE_CONDA/calls"
+  sed -i.bak "s#\"envs\": \[#&\"$FAKE_CONDA/envs/${4##*/}\", #" "$FAKE_CONDA/info.json"
 elif [ "$1" = info ]; then cat "$FAKE_CONDA/info.json"
 elif [ "$1" = shell.bash ]; then echo 'conda() { local x=$UNSET_BY_CONDA; [ "$1" = activate ] || { command conda "$@"; return; }; [ -d "$FAKE_CONDA/envs/$2" ] || return 1; export CONDA_DEFAULT_ENV=$2 PATH="$FAKE_CONDA/envs/$2/bin:$PATH"; }'
 fi
@@ -324,7 +324,8 @@ class Build(Case):
     def test_plan_changes_nothing_and_names_the_commands(self):
         out = self.build("plan", script="train.sbatch", remote_dir=str(self.proj))
         self.assertIn("For: b200", out)
-        self.assertIn("conda create -y -n main-cu128 python=3.11 pip", out)
+        self.assertRegex(out, r"conda create -y -p \S+/envs/main-cu128 python=3.11 pip")
+        self.assertIn("next to main", out)
         self.assertIn("pip install torch==2.9.1 torchvision --index-url https://download.pytorch.org/whl/cu128", out)
         self.assertIn("numpy==1.26 timm==1.0", out)
         self.assertIn("Not included: flash-attn", out)

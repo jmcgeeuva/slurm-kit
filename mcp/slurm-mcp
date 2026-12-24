@@ -1198,7 +1198,10 @@ def build_plan(args, cfg):
     if name in found:
         raise ClusterError(f"an environment named {name} already exists; slurm-kit never changes one. Pass another name.")
     py = ".".join(main["python"].split(".")[:2])
-    steps = [f"conda create -y -n {name} python={py} pip",
+    # next to base: conda's own default can be a scratch folder that the cluster purges
+    parent = os.path.dirname(main["prefix"].rstrip("/"))
+    where = f"-p {shlex.quote(parent + '/' + name)}" if os.path.basename(parent) == "envs" else f"-n {name}"
+    steps = [f"conda create -y {where} python={py} pip",
              f"python -m pip install {' '.join(family)} --index-url https://download.pytorch.org/whl/{cuda}"]
     if pk:
         steps.append("python -m pip install " + " ".join(shlex.quote(x) for x in pk))
@@ -1224,6 +1227,9 @@ def build_plan(args, cfg):
     if direct:
         out.append("Not included, because they weren't installed from PyPI (a package of the same name there can be something else): "
                    + "; ".join(f"{k} from {u}" for k, u in sorted(direct.items())) + ". Install them by hand after the build.")
+    if where.startswith("-p"):
+        out.append(f"Location: {parent}/{name}, next to {base}." + (" WARNING: that looks like scratch space, where clusters "
+                   "delete old files; an environment there can break later." if "scratch" in parent else ""))
     if size:
         out.append(f"Disk: {base} uses {size}; expect about that or less.")
     out += ["", "QUESTION FOR THE USER: show them this plan, commands included. Create it?",
