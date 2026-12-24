@@ -652,11 +652,14 @@ try:
     from importlib import metadata as md
 except ImportError:
     md = None
+twice = set()
 for d in (md.distributions() if md else ()):
     try:
         n = (d.metadata["Name"] or "").lower().replace("_", "-")
         if not n:
             continue
+        if r["pkgs"].get(n, d.version) != d.version:
+            twice.add(n)  # conda and pip both left a record; only one of them is what Python loads
         r["pkgs"][n] = d.version
         du = d.read_text("direct_url.json")  # installed from git, a URL or a folder, not by name from PyPI
         if du and (d.read_text("INSTALLER") or "").strip() != "conda":
@@ -684,6 +687,15 @@ try:
 except Exception as e:
     if "torch" in r["pkgs"]:
         r["error"] = " ".join(("PyTorch did not import: %s" % e).split())[:200]
+for n in sorted(twice):
+    for m in [m for m in r["mods"] if r["mods"][m] == n and not m.startswith("_")][:2]:
+        try:
+            v = getattr(__import__(m), "__version__", None)
+        except Exception:
+            v = None
+        if v:
+            r["pkgs"][n] = str(v)
+            break
 print("RKAUDIT " + json.dumps(r))
 '''
 FINGERPRINT = "LC_ALL=C ls -ldn {p}/conda-meta/history {p}/lib/python3*/site-packages 2>/dev/null | cksum"
@@ -1090,6 +1102,8 @@ def env_warning(args, cfg):
 
 # ---------------------------------------------------------------- building an environment for a GPU type
 
+# loaded at run time by other packages or by downloaded model code, so no import line in the project shows them
+RUNTIME_PKGS = {"accelerate", "einops", "timm", "peft", "sentencepiece", "tokenizers", "bitsandbytes", "tiktoken", "av", "decord"}
 BUILD_DIR = f"{CLUSTER_FACTS}/env-builds"
 PKG_NAME = re.compile(r"^[A-Za-z0-9][\w.-]*(==[\w.!-]+)?$")
 
@@ -1163,6 +1177,8 @@ def build_plan(args, cfg):
     # packages: what the project imports, else everything; the PyTorch family comes from the PyTorch index
     imports = project_imports(args, cfg)
     used = {main["mods"][m] for m in imports if m in (main.get("mods") or {})}
+    if used:
+        used |= RUNTIME_PKGS & set(main["pkgs"])
     pins = "" if str(args.get("pins", "exact")) == "none" else "=="
     ext = [k for k in main.get("ext") or [] if not used or k in used]
     direct = {k: u for k, u in (main.get("direct") or {}).items() if not BUILD_PKGS.match(k) and (not used or k in used)}
@@ -1195,7 +1211,7 @@ def build_plan(args, cfg):
     out = [f"## Plan: new environment {name}", f"For: {', '.join(target)}" + ("" if want else f", which {' + '.join(group)} can't run on") + f". {base} is not changed.",
            table(["", base, name], [("Python", main["python"], py), ("PyTorch", main.get("torch") or "-", f"{torch or 'latest'}+{cuda}"),
                                     ("Packages", len(main["pkgs"]), f"{len(pk)} listed, plus what they need")]),
-           "Packages: " + ("the ones the project's code imports" if used else "every package of " + base) +
+           "Packages: " + ("the ones the project's code imports, and helpers they load at run time" if used else "every package of " + base) +
            (", same versions" if pins else ", newest versions") + ".", "",
            "Commands, in this order (nothing has run yet):", "```", *steps, "```"]
     out.append(f"This PyTorch build supports {', '.join(covers)} (seen in your environment {seen})." if seen else
