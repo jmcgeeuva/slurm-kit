@@ -1052,8 +1052,12 @@ def plan_env_lines(penv, left_out, unknown, good, facts, cfg, args):
                    "environment for it? If yes: slurm_config " + json.dumps({"env_groups": {main: envs}, "project_envs": {proj: main}}) + ".")
     if (args.get("array") or args.get("by_task")) and len(envs) > 1:
         if any(env_support(main, c, facts)[0] == "no" for c in {nd["cap"] for nd in good}):
-            out.append("Note: tasks of this array can run in different environments, and results can differ slightly between "
-                       "PyTorch versions. If they are compared with each other, plan again with same_env: true.")
+            a, b = (facts["envs"].get(envs[0]) or {}).get("pkgs") or {}, (facts["envs"].get(envs[1]) or {}).get("pkgs") or {}
+            diff = [f"{k} {a[k]} / {b[k]}" for k in ("torch", "transformers", "torchvision", "timm", "numpy", "pillow")
+                    if k in a and k in b and a[k] != b[k]]
+            out.append("WARNING: tasks of this array can run in different environments" + (f" ({'; '.join(diff)})" if diff else "") +
+                       ", and that can change results by more than the effect being measured. If the tasks are compared with each "
+                       "other or with earlier runs, plan again with same_env: true, or envs: the one the earlier runs used.")
     return out
 
 
@@ -2754,13 +2758,20 @@ def t_plan(args, cfg):
     # only flagged, with a question for the user (never left out on our own)
     choices = {k.lower(): v for k, v in ((cfg.get("gpu_choices") or {}).get(name or "", {}) or {}).items()}
     ask_types = sorted(t for t in fast_fail if t not in choices)
+    # a GPU type can sit in a partition that lists no price as well as in one that does: its price is the listed one
+    price = defaultdict(float)
+    for nd in nodes:
+        w = billing_weights(usable.get(nd["part"], {}))
+        su, weighted = su_per_hour(w, cpus, mem or def_mem(nd["part"]), n, nd["type"])
+        if weighted:
+            price[nd["type"]] = max(price[nd["type"]], su)
     for nd in nodes:
         nd["gmem"] = nd.get("gmem") or node_gpu_mem(nd["type"], nd["feats"], nd["part"], cfg)
         w = billing_weights(usable.get(nd["part"], {}))
         nd["su"], nd["weighted"] = su_per_hour(w, cpus, mem or def_mem(nd["part"]), n, nd["type"])
         why = []
-        if budget is not None and nd["weighted"] and nd["su"] > budget:
-            why.append(f"≈{nd['su']:.0f} SU/h, over max_su_per_hour")
+        if budget is not None and price[nd["type"]] > budget:
+            why.append(f"≈{price[nd['type']]:.0f} SU/h, over max_su_per_hour")
         if gmem and (nd["gmem"] is None or nd["gmem"] < gmem):
             why.append(f"{nd['gmem']:.0f}G per GPU" if nd["gmem"] else "memory unknown (set gpu_mem)")
         if live and nd["total"] < n:

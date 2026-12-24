@@ -253,6 +253,22 @@ class Plan(Case):
         self.pair()
         self.assertIn("same_env: true", self.plan(array="0-3"))
         self.assertNotIn("different environments", self.plan(array="0-3", same_env=True))
+        self.assertIn("torch 2.5 / 2.11; numpy 1.26 / 2.1", self.plan(array="0-3"))
+
+    def test_budget_applies_in_partitions_without_a_price(self):
+        self.pair()
+        self.call("config", launch_partitions=["gpu", "gpu-shared"])
+        fake = self.d / "bin" / "fake"
+        src = (fake / "sinfo").resolve().read_text()
+        for f in fake.iterdir():
+            if f.is_symlink():
+                f.unlink()
+                f.write_text(src.replace('    ("cpu-node001"', '    ("gpu-node041", "gpu-shared", "b200", 8, 0, 0, 120, 2000000, 0, "b200", "idle"),\n    ("cpu-node001"', 1)
+                             .replace('    "standard": dict(', '    "gpu-shared": dict(MaxTime="3-00:00:00", AllowAccounts="ALL", DefMemPerCPU=4000, TRESBillingWeights=""),\n    "standard": dict(', 1))
+        req = lambda **a: self.plan(**a).split("slurm_submit arguments:")[1].splitlines()[0]
+        self.assertIn("gpu-shared", req())
+        self.assertNotIn("b200", req(max_su_per_hour=600))
+        self.assertNotIn("gpu-shared", req(max_su_per_hour=600))
 
     def test_same_env(self):
         self.call("env_audit")

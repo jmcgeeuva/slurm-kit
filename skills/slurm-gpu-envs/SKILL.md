@@ -46,7 +46,7 @@ source scripts/pick-env.sh main main-cu128
 
 It reads the GPU, activates the first environment that supports it, and logs its choice. If none does, the job stops there with a clear message. Scripts with the older form (`"10.0:main-cu128" "main"`) keep working.
 
-If runs will be compared with each other, keep them in one environment: `slurm_plan same_env: true`.
+**Results can change between environments, not only speed.** In a real case the same evaluation scored exactly the same in seven runs on three GPU types, and two points differently in an environment with a newer PyTorch and `transformers`. If runs will be compared with each other, keep them in one environment: `slurm_plan same_env: true`, or `envs: ["<the one the earlier runs used>"]` when comparing with earlier results. Before trusting a new pair, run one finished task in both and compare the scores.
 
 ## 4. When no environment supports a GPU type
 
