@@ -3,6 +3,7 @@
 ## [0.18.0] - 2026-12-23
 ### Added
 - `slurm_env_build`: builds a conda environment for GPU types the project's environment can't run on. `plan` shows the packages and exact commands and changes nothing. `create` runs them only with your approval, under a new name. `collect` audits the result and pairs it if it supports the GPUs. It creates the environment next to the one it is based on, because conda's default can be a scratch folder that gets purged. It takes only the packages your project imports, with the versions Python really loads (conda and pip can leave conflicting records), prefers a PyTorch build already seen to support those GPUs in one of your environments, and names what it leaves out (packages compiled against PyTorch, or installed from git or a URL). Existing environments are never changed.
+- GitHub Actions runs the tests on Python 3.9 to 3.15 on Linux, and on macOS.
 - `env_build: "job"` builds in a CPU job, for sites that don't allow installs on login nodes.
 
 ### Changed

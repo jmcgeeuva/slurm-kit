@@ -16,7 +16,7 @@ Everything runs with the Python standard library; there is nothing to install. T
 claude --plugin-dir .
 ```
 
-Run the tests (they use a fake Slurm and fake conda environments):
+Run the tests (they use a fake Slurm and fake conda environments). GitHub runs them on every pull request, on Python 3.9 and newer:
 
 ```bash
 for t in tests/test_*.py; do python3 "$t" || break; done
