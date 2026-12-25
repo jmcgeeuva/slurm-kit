@@ -7,6 +7,7 @@
 - `slurm_plan` asks which environment a project uses even before the first audit.
 ### Added
 - `slurm_submit` refuses a script that runs Python without activating an environment (`no_env: true` when the job needs none). In a real run, such a job failed after 5 seconds with `python: command not found`. It now pulls first and then checks the script the job will run.
+- `slurm_submit` refuses a job that could land on a GPU type its environment is known not to support, and names the constraint that avoids it. Before, it only warned, after submitting, and looked only at the arguments, not at the script's own `#SBATCH` lines. `any_gpu: true` submits anyway. It still only warns when the script uses `pick-env.sh` and no node feature separates the GPU types, or when the script names or excludes nodes.
 
 ## [0.18.0] - 2026-12-23
 ### Added

@@ -25,6 +25,7 @@ Return `NEEDS_DECISION` with one question and the options, without submitting, w
 - the script's environment can't be read (the activate line uses a variable, or sits in a file that isn't a launch file): ask which conda environments the project uses. Run `slurm_env_probe` only when asked (it submits jobs);
 - a tool answers `SETUP NEEDED`: return its questions as written;
 - the batch script activates no environment and the plan has no `Activate line`: ask which environment the project uses. Pass `no_env: true` only with the user's word that the job needs none;
+- `slurm_submit` refuses because the job can land on a GPU its environment can't run on: use the fix it names (the plan's arguments and `Activate line`) and submit again. Return the refusal only if that doesn't solve it. Pass `any_gpu: true` only with the user's word;
 - the repo has no remote, or the push fails;
 - `slurm_plan` prints a `QUESTION FOR THE USER` line: return that question as written, with its options (a GPU type that keeps failing: "block it" or "keep trying it"; environments: yes or no, plus the `slurm_config` arguments for each answer). Don't decide it yourself. If your brief says the user can't be asked, launch the plan as it stands (it uses only what the user already approved), save nothing, and put the open question in `next:`;
 - `slurm_submit` refuses because recent submissions failed fast: return what failed and why (`slurm_doctor`), and ask whether to resubmit. Pass `user_request` only with the user's own words.

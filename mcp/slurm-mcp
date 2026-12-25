@@ -644,8 +644,8 @@ def env_support(env, cap, facts):
     if any(int(m.group(1)) <= want[0] * 10 + want[1] for m in
            (re.match(r"^compute_(\d+)$", x) for x in rec.get("arches") or []) if m):
         return "unknown", f"{env} has only forward-compatible (PTX) code for it, which its CUDA libraries may not support"
-    top = max(sm)
-    return "no", f"{env} supports up to sm_{top[0]}{top[1]}"
+    low, top = min(sm), max(sm)
+    return "no", f"{env} supports " + (f"sm_{low[0]}{low[1]} and newer" if want < low[:2] else f"up to sm_{top[0]}{top[1]}")
 
 
 def best_support(envs, cap, facts):
@@ -1167,31 +1167,103 @@ def plan_env_lines(penv, left_out, unknown, good, facts, cfg, args):
     return out
 
 
-def env_warning(args, cfg):
-    """After a submission: warn when the job can land on a GPU type its script's environments don't support."""
-    facts = load_facts(cfg)
-    if not (facts["envs"] or facts["evidence"]) or re.match(r"^(?:gpu:)?0$", str(args.get("gres", ""))):
-        return ""
-    m = GPU_RX.search(str(args.get("gres", "")))
-    if not m:
-        return ""
-    if m.group(1):
-        types = {m.group(1)}
-    else:
-        want = [p for p in str(args.get("partition") or "").split(",") if p]
-        types = {t for p, ts in cluster_gpu_types(cfg).items() if not want or p in want for t in ts}
-        toks = [gpu_key(x) for x in re.split(r"[|&,]", str(args.get("constraint") or "")) if x]
-        if toks:
-            types = {t for t in types if any(gpu_key(t) in k or k in gpu_key(t) for k in toks)}
-    how, envs = script_envs(read_script(args, cfg))
-    bad = sorted(t for t in types if envs and best_support(envs, gpu_cap(t, cfg, facts), facts)[0] == "no")
+SBATCH_KEYS = {"-p": "partition", "--partition": "partition", "--gres": "gres", "-C": "constraint", "--constraint": "constraint",
+               "-G": "gpus", "--gpus": "gpus", "--gpus-per-node": "gpus", "--gpus-per-task": "gpus", "-w": "nodes",
+               "--nodelist": "nodes", "-x": "nodes", "--exclude": "nodes"}
+
+
+def sbatch_lines(text):
+    """Which GPUs a batch script asks for in its #SBATCH lines: {partition, gres, constraint, gpus, nodes}."""
+    res = {}
+    for line in text.splitlines():
+        if line.strip() and not line.startswith("#"):
+            break  # sbatch stops reading options at the first command
+        if not re.match(r"#SBATCH\s", line):
+            continue
+        try:
+            words = shlex.split(line[7:], comments=True)
+        except ValueError:
+            continue
+        for i, w in enumerate(words):
+            key, eq, val = w.partition("=")
+            if not w.startswith("--") and len(w) > 2 and w[:2] in SBATCH_KEYS:  # -pgpu
+                key, eq, val = w[:2], "=", w[2:]
+            if key in SBATCH_KEYS:
+                res[SBATCH_KEYS[key]] = val if eq else (words[i + 1] if i + 1 < len(words) else "")
+    return res
+
+
+def env_misfit(args, cfg, text, facts):
+    """GPU types this submission can land on that no environment of its script supports, or None. Reads the arguments first,
+    then the script's own #SBATCH lines, as sbatch does."""
+    how, envs = script_envs(text)
+    if not envs or not (facts["envs"] or facts["evidence"]):
+        return None
+    req = sbatch_lines(text)
+    ask = str(args.get("gres") or "") or req.get("gres") or ""
+    if "gpu" not in ask and not args.get("gres") and req.get("gpus"):
+        ask = "gpu:" + req["gpus"]
+    m = re.search(r"\bgpu(?::([A-Za-z][\w.-]*|\d+g\.[\w.]+))?(?::(\d+))?(?![\w.])", ask)
+    if not m or m.group(2) == "0":
+        return None
+    want = [p for p in str(args.get("partition") or req.get("partition") or "").split(",") if p]
+    cons = str(args.get("constraint") or req.get("constraint") or "").lower()
+    alts = [[t for t in re.sub(r"[\[\]()]|\*\d+", "", alt).split("&") if t] for alt in cons.split("|")] if cons else []
+    try:
+        out = run("sinfo -a -h -o '%P|%G|%f'", cfg)
+    except ClusterError:
+        return None
+    good, bad = [], []  # (type, features)
+    for line in out.splitlines():
+        part, _, rest = line.partition("|")
+        gres, _, feats = rest.partition("|")
+        if part.rstrip("*") not in want if want else not part.endswith("*"):
+            continue
+        feats = [f for f in feats.strip().lower().split(",") if f and f != "(null)"]
+        for t, _n in GPU_RX.findall(gres):
+            if not t or (m.group(1) and gpu_key(t) != gpu_key(m.group(1))):
+                continue
+            if alts and not any(all(tok in feats or gpu_key(tok) == gpu_key(t) for tok in alt) for alt in alts):
+                continue
+            state, why = best_support(envs, gpu_cap(t, cfg, facts, feats), facts)
+            (bad if state == "no" else good).append((t, feats, why))
+    if not bad:
+        return None
+    # features that keep the job on the GPUs that work, when the nodes have any
+    off, keep = {f for _t, feats, _w in bad for f in feats}, set()
+    for t, feats, _why in good:
+        ok = [f for f in feats if f not in off]
+        keep.add(next((f for f in ok if gpu_key(t) in gpu_key(f)), ok[0] if ok and MIG.match(t) else ""))
+    return {"how": how, "envs": envs, "bad": {t: why for t, _f, why in bad}, "good": sorted({t for t, _f, _w in good}),
+            "constraint": "|".join(sorted(keep)) if keep and "" not in keep else "",
+            # node lists and nested constraints aren't worked out here, so such a job only gets a warning
+            "sure": not req.get("nodes") and "(" not in cons}
+
+
+def env_gate(args, cfg, text):
+    """Before a submission: refuse a job that can land on a GPU type its environments can't run on. Returns a warning
+    instead where nothing better can be asked for."""
+    bad = env_misfit(args, cfg, text, load_facts(cfg))
+    if bad:  # an environment may have been rebuilt since the audit
+        bad = env_misfit(args, cfg, text, refresh_facts(cfg, bad["envs"]))
     if not bad:
         return ""
-    return (f"\nWarning: this job may land on {', '.join(bad)}, which its environment{'s' if len(envs) > 1 else ''} "
-            f"({', '.join(envs)}) can't run on. " +
-            ("pick-env.sh will stop it there before it runs any code." if how == "pick" else
-             "It would fail there: activate with pick-env.sh and a paired environment (slurm-gpu-envs skill).") +
-            " slurm_plan leaves such GPU types out.")
+    where = (f"this job can land on {', '.join(sorted(bad['bad']))}, which its environment{'s' if len(bad['envs']) > 1 else ''} "
+             f"({', '.join(bad['envs'])}) can't run on ({'; '.join(sorted(set(bad['bad'].values())))})")
+    if args.get("any_gpu") or not bad["sure"]:
+        return f"\nWarning: {where}."
+    if bad["how"] == "pick" and bad["good"] and not bad["constraint"]:
+        return (f"\nWarning: {where}, and no node feature separates those GPUs from the others. pick-env.sh will stop it "
+                "there before it runs any code.")
+    fix = []
+    if bad["constraint"]:
+        fix.append(f"keep it on the GPUs that work with constraint: \"{bad['constraint']}\"")
+    elif bad["good"]:
+        fix.append(f"ask for one GPU type that works ({', '.join(bad['good'])}) in gres")
+    fix.append("run slurm_plan with script and remote_dir: it leaves those GPU types out and gives the pick-env.sh line, or the "
+               "question to ask the user when another environment could be paired")
+    raise ClusterError(f"Refused, nothing was submitted: {where}. To fix it, " + ", or ".join(fix) +
+                       ". Pass any_gpu: true only if the user says to submit it anyway.")
 
 
 # ---------------------------------------------------------------- building an environment for a GPU type
@@ -1437,13 +1509,15 @@ def t_submit(args, cfg):
                                "Pass allow_duplicate: true if a second copy is intended.")
     if args.get("git_pull", True):  # first, so the check below reads the script the job will run
         run(cd_cmd(rdir) + " && { ! git rev-parse --git-dir >/dev/null 2>&1 || git pull --ff-only; }", cfg, timeout=180)
-    if not args.get("no_env") and lacks_env(read_script(args, cfg)):
+    text = read_script(args, cfg)
+    if not args.get("no_env") and lacks_env(text):
         raise ClusterError(
             f"Refused: {script} runs Python but never activates an environment, so the job would fail with \"python: command not "
             "found\" or a missing package. That earlier scripts of the project do the same is no reason to skip it: they relied on "
             "whatever was active in the shell that submitted them. slurm_plan with script and remote_dir gives the activate line, "
             "or the question to ask the user when the project's environment isn't known. Pass no_env: true only if the user says "
             "this job needs no environment.")
+    warning = env_gate(args, cfg, text)
     pre = [cd_cmd(rdir)]
     if cfg.get("env_setup"):
         # sbatch exports the submitting shell (--export=ALL); a non-interactive ssh shell often lacks the
@@ -1514,7 +1588,7 @@ def t_submit(args, cfg):
         msg += (f"\nChain of {chain}: each link starts after the previous one ends for any reason "
                 "(afterany), so the script must resume from its latest checkpoint and exit at once when "
                 "training is already done.")
-    return msg + env_warning(args, cfg) + push_facts(cfg) + scout_hint(cfg)
+    return msg + warning + push_facts(cfg) + scout_hint(cfg)
 
 
 # ---------------------------------------------------------------- launch files to git
@@ -3855,9 +3929,9 @@ TOOLS = {
     "slurm_submit": (t_submit, "Submit a batch script. Runs `git pull --ff-only` in remote_dir first (so the cluster "
                      "runs the code you pushed), routes output to out_root/<project>/logs, refuses a second copy of a job "
                      "name already queued unless allow_duplicate, retries safely when Slurm is busy, and with chain: N "
-                     "submits N links joined by afterany for runs longer than the time limit. Takes array and export (env vars) for job arrays and sweeps. Warns (never excludes nodes) "
-                     "when the job could land on a GPU type with no working environment. Refuses a script that runs Python "
-                     "without activating an environment.",
+                     "submits N links joined by afterany for runs longer than the time limit. Takes array and export (env vars) for job arrays and sweeps. Refuses a script that runs Python "
+                     "without activating an environment, and a job that could land on a GPU type its environment is known not "
+                     "to support.",
                      {**S(user_request={"type": "string", "description": "the user's own words asking to submit "
                                          "even though recent submissions of this job failed fast"},
                           retry_of={"type": "string", "description": "the failed job this submission retries; a job "
@@ -3865,6 +3939,8 @@ TOOLS = {
                           script={"type": "string"}, remote_dir={"type": "string"},
                           no_env={"type": "boolean", "description": "submit a Python script that activates no "
                                   "environment; only when the user says the job needs none"},
+                          any_gpu={"type": "boolean", "description": "submit although the job can land on a GPU type its "
+                                   "environment can't run on; only when the user says so"},
                           script_args={"type": "array", "items": {"type": "string"}},
                           partition={"type": "string"}, gres={"type": "string", "description": "e.g. gpu:a100:1"},
                           time={"type": "string"}, constraint={"type": "string"}, job_name={"type": "string"},

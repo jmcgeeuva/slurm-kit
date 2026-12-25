@@ -3,7 +3,7 @@
 
 Runs against the fake Slurm in tests/fakeslurm and fake conda environments; needs bash and nothing else.
 """
-import json, os, shutil, subprocess, sys, tempfile, time, unittest
+import json, os, re, shutil, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -169,7 +169,7 @@ class Audit(Case):
         self.assertNotIn("Left out: b200", out)
         self.assertNotIn("main", mcp.load_facts(cfg)["evidence"])
         self.assertIn(f"main\t{OLD}", self.tsv())  # a plan doesn't write to the cluster; the next submit does
-        self.call("submit", script="train.sbatch", remote_dir=str(self.proj), gres="gpu:1", partition="gpu")
+        self.call("submit", script="train.sbatch", remote_dir=str(self.proj), gres="gpu:1", partition="gpu", constraint="a100|a6000")
         self.assertIn(f"main\t{NEW}", self.tsv())
 
     def test_facts_are_per_cluster(self):
@@ -275,14 +275,60 @@ class Plan(Case):
         self.call("config", env_groups={"main": ["main", "main-new"]}, project_envs={"vision": "main"})
         self.assertIn("source scripts/pick-env.sh main-new\n", self.plan(same_env=True) + "\n")
 
-    def test_submit_warns_from_the_script_itself(self):
+    def submit(self, text=None, **args):
+        if text:
+            script(self.proj / "train.sbatch", "#!/bin/bash\n" + text + "\npython train.py\n")
+        return self.call("submit", script="train.sbatch", remote_dir=str(self.proj), allow_duplicate=True, **args)
+
+    def refused(self, *a, **k):
+        with self.assertRaisesRegex(mcp.ClusterError, "nothing was submitted: this job can land on b200, ") as e:
+            self.submit(*a, **k)
+        return str(e.exception)
+
+    def test_submit_refuses_a_gpu_the_environment_cant_run_on(self):
+        gpu = dict(gres="gpu:1", partition="gpu")
+        self.assertNotIn("Warning", self.submit(**gpu))  # nothing audited: support is unknown, so it runs
         self.call("env_audit")
         self.pair()  # approved, but the script still activates only main
-        args = dict(script="train.sbatch", remote_dir=str(self.proj), gres="gpu:1", partition="gpu")
-        self.assertIn("may land on b200", self.call("submit", **args))
-        self.assertNotIn("Warning", self.call("submit", **args, constraint="a100|a6000", allow_duplicate=True))
-        script(self.proj / "train.sbatch", "#!/bin/bash\nsource scripts/pick-env.sh main main-new\n")
-        self.assertNotIn("Warning", self.call("submit", **args, allow_duplicate=True))
+        msg = self.refused(**gpu)
+        fix = re.search(r'constraint: "([^"]+)"', msg).group(1)
+        self.assertNotIn("b200", fix)
+        self.assertNotIn("Warning", self.submit(**gpu, constraint=fix))
+        self.assertNotIn("Warning", self.submit(**gpu, constraint="a100|a6000"))
+        self.assertNotIn("Warning", self.submit(gres="gpu:a100:1", partition="gpu"))
+        self.assertNotIn("Warning", self.submit(gres="gpu:1", partition="interactive"))
+        self.refused(gres="gpu:b200:1", partition="gpu")
+        self.assertIn("Warning", self.submit(**gpu, any_gpu=True))
+        self.assertNotIn("Warning", self.submit("source scripts/pick-env.sh main main-new", **gpu))
+
+    def test_submit_reads_the_scripts_own_sbatch_lines(self):
+        self.call("env_audit")
+        for head in ("#SBATCH --partition=gpu --gres=gpu:1", "#SBATCH -p gpu\n#SBATCH --gpus-per-node=1", "#SBATCH --gres gpu:b200:1",
+                     "#SBATCH -G b200:1  # one GPU", "#SBATCH --gres=lscratch:9,gpu:2", "#SBATCH -pgpu\n#SBATCH --gres=gpu"):
+            self.refused(head + "\nsource activate main")
+        for head in ("#SBATCH --partition=gpu", "#SBATCH --gres=gpu:1 -C a6000", "#SBATCH --gres=gpu:1 -p interactive",
+                     "#SBATCH --gres=gpu:0", "##SBATCH --gres=gpu:1", "echo\n#SBATCH --gres=gpu:1", "#SBATCH --gres=gpu:1 -C 'a100&a100_80gb'"):
+            self.assertEqual(mcp.env_gate({}, mcp.load_config(), "#!/bin/bash\n" + head + "\nsource activate main\n"), "", head)
+        self.assertIn("Warning", self.submit("#SBATCH --gres=gpu:1 --exclude=gpu-node040\nsource activate main"))
+        self.assertNotIn("Warning", self.submit("#SBATCH --gres=gpu:b200:1\nsource activate main", gres="gpu:a100:1"))
+
+    def test_submit_accepts_what_the_plan_asks_for(self):
+        self.call("env_audit")
+        args = json.loads(self.plan().split("slurm_submit arguments:")[1].splitlines()[0])
+        self.assertNotIn("Warning", self.submit(**args))
+
+    def test_submit_sees_a_rebuilt_environment(self):
+        self.call("env_audit")
+        self.env("main", NEW, {"numpy": "1.26", "timm": "1.0", "torch": "2.11"})
+        self.assertNotIn("Warning", self.submit(gres="gpu:1", partition="gpu", constraint="b200"))
+
+    def test_submit_only_warns_when_no_feature_separates_the_gpus(self):
+        self.call("env_audit")
+        real = mcp.run
+        blind = lambda cmd, cfg, **k: re.sub(r"\|[^|\n]*$", "|(null)", real(cmd, cfg, **k), flags=re.M) if "%f" in cmd else real(cmd, cfg, **k)
+        with mock.patch.object(mcp, "run", blind):
+            self.assertIn("ask for one GPU type that works (a100", self.refused(gres="gpu:1", partition="gpu"))
+            self.assertIn("pick-env.sh will stop it", self.submit("source scripts/pick-env.sh main", gres="gpu:1", partition="gpu"))
 
     def test_duplicate_in_a_hidden_partition_is_refused(self):
         args = dict(script="train.sbatch", remote_dir=str(self.proj), gres="gpu:1", partition="gpu", job_name="x")

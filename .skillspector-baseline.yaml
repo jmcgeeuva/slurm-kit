@@ -6,31 +6,31 @@ version: 2
 scanner_version: 2.13.9
 rules: []
 fingerprints:
-- hash: sha256:9f70df852fd8c85faba02527852e6cdeab849942ae3af0ab24f097e804b57b0d
+- hash: sha256:c735f13834b0b2893fac7c5afac6ba4e7678b372d809e870ec78874df4126e42
   rule_id: AST4
   file: mcp/slurm-mcp
   reason: "Expected: the server's job is to run Slurm commands (over ssh, or locally on the cluster) and git in the user's own project. Every call passes an argument list (no shell=True), closes stdin and has a timeout."
-- hash: sha256:942d75a00f5d98997fe766dbaa9eeb224083a586a2ac5590f68980c30743e5c1
+- hash: sha256:db6ebc136f3eee3825060f05cba754e3ba2ac605aa6af9256b7855c1ea1c0ccb
   rule_id: AST4
   file: mcp/slurm-mcp
   reason: "Expected: the server's job is to run Slurm commands (over ssh, or locally on the cluster) and git in the user's own project. Every call passes an argument list (no shell=True), closes stdin and has a timeout."
-- hash: sha256:ca090e59b53e7bfa4810b65dc5a76f71ac033187312fbb554182f20b23bcd060
+- hash: sha256:eb8779e7d84b73827a1cd2446940e2bdbba6bfb26ddac656840c1c8db5c27c67
   rule_id: AST4
   file: mcp/slurm-mcp
   reason: "Expected: the server's job is to run Slurm commands (over ssh, or locally on the cluster) and git in the user's own project. Every call passes an argument list (no shell=True), closes stdin and has a timeout."
-- hash: sha256:a40edde7a142b49ad595fa2d2b56bc892c4ce7d8974a83e6152f498896389a78
+- hash: sha256:89f6ca2681ff4ecd4d2dbbfb2fc6c38c5eeb1c76468e2a3118665f1fdbec874d
   rule_id: AST4
   file: mcp/slurm-mcp
   reason: "Expected: the server's job is to run Slurm commands (over ssh, or locally on the cluster) and git in the user's own project. Every call passes an argument list (no shell=True), closes stdin and has a timeout."
-- hash: sha256:693656a53847cfb80c844fdc97bcad4ac49b79fd752a071a495cc87188d7fe1d
+- hash: sha256:b9bdb8ba3806e2211d8444867237c5a7dfefb6fada3d59deb9384ec9c33a527f
   rule_id: AST4
   file: tests/test_envs.py
   reason: "Test only: runs the plugin's own pick-env.sh in bash with fake conda and nvidia-smi commands, and git init/add, all in a temporary folder."
-- hash: sha256:0cb0e00d807de0004695b2164acb2932fcdc07dc7b335b3c4d7b6ed3b3504851
+- hash: sha256:5d510c57e24cbfd348d4378f96dbf1b8320abab6935cea532426d7f5811bae67
   rule_id: AST4
   file: tests/test_envs.py
   reason: "Test only: runs the plugin's own pick-env.sh in bash with fake conda and nvidia-smi commands, and git init/add, all in a temporary folder."
-- hash: sha256:908fb4573853502cfbf85bb4db15446161caa2de3c8632365b2582c324a72d93
+- hash: sha256:1eb0fea22950148738ce7a13fccd1ca32f2d0706259ea93d108a31ca9d5a1db0
   rule_id: AST4
   file: tests/test_envs.py
   reason: "Test only: runs the plugin's own pick-env.sh in bash with fake conda and nvidia-smi commands, and git init/add, all in a temporary folder."
@@ -46,7 +46,7 @@ fingerprints:
   rule_id: BH1
   file: .claude-plugin/plugin.json
   reason: "By design: the plugin ships one PreToolUse hook (hooks/guard-slurm). It only ever denies (mass scancel, recursive deletes of a whole home or scratch folder, raw sbatch/scancel unless set to passthrough) and otherwise gives no decision, so normal permission prompts still apply."
-- hash: sha256:be8af938b2e997db4867e002e3cdfbe5be352c5bb010771664a2e297d33b87e9
+- hash: sha256:aab3a6af1e1e1cc6c8c835c7dce217f22dba0629d8f05865c526d62c86717a7b
   rule_id: RA2
   file: mcp/slurm-mcp
   reason: "Expected: slurm_env_build runs one conda/pip install in the background, because it takes longer than a tool call. It starts only with the user's approval of the exact commands, ends when the install ends, and nothing restarts it."
