@@ -156,6 +156,25 @@ Then start a new session and ask about your jobs. Nothing is preset, so the agen
 
 Other Agent Plugins clients read `plugin.json`, `skills/`, `mcp.json` and `hooks.json` from this repo directly; see the [compatible clients](https://agent-plugins.org/compatible-clients) list for how each one installs a plugin.
 
+### Uninstall
+
+```bash
+claude plugin uninstall slurm-kit@slurm-kit
+```
+
+To also drop the marketplace entry:
+
+```bash
+claude plugin marketplace remove slurm-kit
+```
+
+Uninstalling removes the plugin but leaves your settings behind. slurm-kit keeps a single `config.json` (host, account, output root, environments) — delete it if you want a clean slate:
+
+- Default location: `~/.config/slurm-kit/config.json` (remove the whole `~/.config/slurm-kit/` folder).
+- If `$SLURM_KIT_CONFIG`, `$PLUGIN_DATA` or `$CLAUDE_PLUGIN_DATA` is set, the file lives there instead.
+
+On the cluster itself, environment facts are cached in `~/.config/slurm-kit/` there too (`env-facts.tsv` and `env-runs/`); remove that folder on the cluster to clear them. slurm-kit never touches your job output, scripts or scratch data.
+
 ## Usage
 
 Ask in plain words; the agent picks the tool.
