@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+### Added
+- Per-project config: `slurm_config` takes a `project` argument to set `host`, `account`, `out_root` or `env_setup` for one project, stored under `projects` and laid over the global values. Once any project is set, the first time slurm-kit meets a project it has no entry for it shows the global settings and asks whether they are right for it before running, so a new project can't silently inherit the wrong cluster. A project it already picks an environment for counts as known. Without any project set, nothing changes: one global config, no questions. See [CONFIG.md](docs/CONFIG.md#per-project-settings).
+
 ## [0.19.0] - 2026-12-24
 ### Changed
 - Nothing is preset on install. `host`, `account`, `out_root` and `env_setup` start empty, and the tools return the setup questions for the agent to ask instead of running. `slurm_check` offers the accounts, scratch folder and conda modules it finds. `"none"` is a valid answer for the account and `env_setup`.
