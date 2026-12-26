@@ -91,6 +91,32 @@ Four runs of one sweep: treat it as an example, not a benchmark.
 | **`gpu-node-doctor`** | For jobs that hang with no error: measure failure rates, bisect with tiny jobs, and draft a support ticket. |
 | **Safety hook** | Blocks mass cancels and deleting a whole scratch or home folder. |
 
+## The flow
+
+From your own training code to results on scratch. slurm-kit never writes or edits your training code — it starts from code you already have.
+
+```mermaid
+flowchart TD
+    setup["<b>First-run setup</b><br/>host · account · out_root · env_setup<br/>saved to one config.json"]
+    sync["<b>Sync code</b> (slurm-workflow)<br/>git push here · git pull on the cluster"]
+    audit["<b>Audit environments</b> (slurm-gpu-envs)<br/>which GPU archs each env's PyTorch supports<br/><i>optional · remembered per project</i>"]
+    write["<b>Write the script</b> (slurm-creator)<br/>--mem, --cpus, --gres, --time, partition<br/>sized from your code + measured past runs"]
+    launch["<b>Launch</b> (slurm-launch → launcher agent)<br/>smoke-test · multi-GPU scaling · slurm_plan<br/>submit to every GPU type big enough"]
+    gate{"<b>slurm_submit gate</b><br/>env can't run on that GPU?<br/>Python script with no env line?"}
+    queued(["Queued / running<br/>results → scratch (out_root)"])
+    watch["<b>Monitor</b> (slurm-watch)<br/>table: job · epoch/iter · loss · val<br/>once, or every N hours"]
+    triage["<b>Triage</b> (slurm-doctor → triage agent)<br/>won't-start · OOM · wrong-GPU env · timeouts"]
+    fix["<b>Follow-through</b><br/>slurm-rightsize · slurm-priority · slurm-chain"]
+
+    setup --> sync --> audit --> write --> launch --> gate
+    gate -- "refuses, names the fix<br/>(override any_gpu / no_env)" --> write
+    gate -- passes --> queued --> watch
+    watch -- healthy --> queued
+    watch -- "stuck / failed / wasteful" --> triage --> fix --> launch
+```
+
+Host, account, out_root and env_setup are install-wide (one `config.json`); only the environment a project uses is remembered per project (keyed by the project folder name). See the [tool reference](docs/TOOLS.md) and [configuration](docs/CONFIG.md).
+
 ## Try it in one minute, no cluster needed
 
 slurm-kit has a small built-in **demo cluster**. Clone the repo and start Claude Code with it:
