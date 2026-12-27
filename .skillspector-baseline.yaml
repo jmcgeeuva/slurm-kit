@@ -6,19 +6,19 @@ version: 2
 scanner_version: 2.13.9
 rules: []
 fingerprints:
-- hash: sha256:8f0f8bd94c5b85eef44461d9d8539a07b04ce6a093cef99c9a18b95c7829bfd0
+- hash: sha256:1ed768fc209a217555d3842f922765edf9c7b70f414876372e56e9162431aa3e
   rule_id: AST4
   file: mcp/slurm-mcp
   reason: "Expected: the server's job is to run Slurm commands (over ssh, or locally on the cluster) and git in the user's own project. Every call passes an argument list (no shell=True), closes stdin and has a timeout."
-- hash: sha256:24a93eb9fb86f3b8237fa9f62caa7432c43bdaea03a7a146cb934db2f3d0cafe
+- hash: sha256:bd3207c7c83b1ed9e9e53014358781c1b08fd3ae3f785f5f89ab8803fd23d4c8
   rule_id: AST4
   file: mcp/slurm-mcp
   reason: "Expected: the server's job is to run Slurm commands (over ssh, or locally on the cluster) and git in the user's own project. Every call passes an argument list (no shell=True), closes stdin and has a timeout."
-- hash: sha256:293241d2d14ecb55d375a6458ef346c917d343c2d4132a869405b8a513dec17f
+- hash: sha256:196e050f34f25aafbb41fad41e6b796c65e53055404e9b30d1999b3c6acbb0ac
   rule_id: AST4
   file: mcp/slurm-mcp
   reason: "Expected: the server's job is to run Slurm commands (over ssh, or locally on the cluster) and git in the user's own project. Every call passes an argument list (no shell=True), closes stdin and has a timeout."
-- hash: sha256:13a5d4b1fed4558c6be05462c17840a942a98f5c9459ef5f01d503cbed17d4a0
+- hash: sha256:ce72d59ff37dd62d4de4527f0f418775a8b2a0c711ab16c0aebce730a59c9f42
   rule_id: AST4
   file: mcp/slurm-mcp
   reason: "Expected: the server's job is to run Slurm commands (over ssh, or locally on the cluster) and git in the user's own project. Every call passes an argument list (no shell=True), closes stdin and has a timeout."
@@ -46,7 +46,7 @@ fingerprints:
   rule_id: BH1
   file: .claude-plugin/plugin.json
   reason: "By design: the plugin ships one PreToolUse hook (hooks/guard-slurm). It only ever denies (mass scancel, recursive deletes of a whole home or scratch folder, raw sbatch/scancel unless set to passthrough) and otherwise gives no decision, so normal permission prompts still apply."
-- hash: sha256:d96564634c7c5515a9972e7ab98956288256ae6ae1aacb60e29e8606d937edc2
+- hash: sha256:2cec5e7f22723334d9e1cb0a30103eb9507ad670be55b2b548c867ca20131d34
   rule_id: RA2
   file: mcp/slurm-mcp
   reason: "Expected: slurm_env_build runs one conda/pip install in the background, because it takes longer than a tool call. It starts only with the user's approval of the exact commands, ends when the install ends, and nothing restarts it."

@@ -170,5 +170,52 @@ class PerProject(Case):
         mcp.project_gate("slurm_plan", "vision", {"host": "demo", "projects": {"a": {}}})  # no raise
 
 
+class CpuSizing(Case):
+    """--cpus-per-task is sized from each run's own busy cores, not the newest run's efficiency times the
+    largest CPU request any run ever made. Reproduces the GES qwen7b runs: three job names, each run twice
+    with a different --cpus-per-task, where the old code multiplied by a stale count and over-recommended."""
+
+    # name: (cpus, eff, elapsed_sec) per run -- cpu_used is eff * cpus * elapsed, so busy cores = eff * cpus
+    RUNS = {
+        "edit_zsre":        [(8, 0.18, 2057), (3, 0.40, 2180)],   # busy 1.44, 1.20 -> p90 1.44 -> 3 (bug gave 5)
+        "prior_keys":       [(8, 0.12, 387),  (2, 0.35, 247)],    # busy 0.96, 0.70 -> ~1 core       -> 1 (bug gave 5)
+        "easyedit_baseline":[(8, 0.12, 2034), (5, 0.20, 2011)],   # busy 0.96, 1.00 -> ~1 core       -> 1 (bug gave 3)
+    }
+
+    def fake_usage(self):
+        jobs, jid = {}, 24669548
+        for name, runs in self.RUNS.items():
+            for cpus, eff, el in runs:
+                jobs[str(jid)] = dict(id=str(jid), name=name, state="COMPLETED", elapsed=el, limit=7200,
+                                      cpus=cpus, cpu_used=eff * cpus * el, req_mem=16.0, rss=4.0,
+                                      gpus=0, gpuutil=None, gpumem=0.0, partition="standard")
+                jid += 1
+        return jobs
+
+    def cells(self, text, name):
+        for line in text.splitlines():
+            if line.startswith("| " + name + " "):
+                return [c.strip() for c in line.strip().strip("|").split("|")]
+        self.fail(name + " not in the table:\n" + text)
+
+    def test_sized_from_each_runs_own_busy_cores(self):
+        with mock.patch.object(mcp, "read_usage", lambda cfg, ids, days: self.fake_usage()):
+            text = self.call("efficiency", days=90)
+        # recommended --cpus-per-task (column 9): per-run busy cores, not stale-max x newest-eff
+        self.assertEqual(self.cells(text, "edit_zsre")[9], "3")          # was 5
+        self.assertEqual(self.cells(text, "prior_keys")[9], "1")         # was 5
+        self.assertEqual(self.cells(text, "easyedit_baseline")[9], "1")  # was 3
+        # CPUs column (7) shows the range of requests, not one stale count as if it covered every run
+        self.assertEqual(self.cells(text, "edit_zsre")[7], "3–8")
+        self.assertEqual(self.cells(text, "prior_keys")[7], "2–8")
+        self.assertEqual(self.cells(text, "easyedit_baseline")[7], "5–8")
+
+    def test_uniform_cpu_requests_show_a_single_count(self):
+        self.RUNS = {"steady": [(4, 0.2, 1800), (4, 0.25, 1800)]}
+        with mock.patch.object(mcp, "read_usage", lambda cfg, ids, days: self.fake_usage()):
+            text = self.call("efficiency", days=90)
+        self.assertEqual(self.cells(text, "steady")[7], "4")  # no range when every run asked the same
+
+
 if __name__ == "__main__":
     unittest.main()
