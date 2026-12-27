@@ -2194,7 +2194,10 @@ def t_efficiency(args, cfg):
         ce = pct(cpu_eff, 0.9) if cpu_eff else None
         rec_cpu = cpus
         busy_p90 = pct(busy_cores, 0.9) if busy_cores else None
-        if ce is not None and busy_p90 is not None and cpus > 1 and ce < 0.6:
+        # Size from the 90th-percentile busy cores, never above the largest request. A run that was efficient
+        # only because it ran on few CPUs must not keep the big request: busy cores, not per-run efficiency,
+        # say how many cores the work needs. A genuinely CPU-bound job keeps its cores (busy ~= its request).
+        if busy_p90 is not None and cpus > 1:
             rec_cpu = min(cpus, cpus_for(busy_p90, gpu=ngpu > 0))
         rmem = re.match(r"^(\d+)G$", rec_mem)
         for j in ok:

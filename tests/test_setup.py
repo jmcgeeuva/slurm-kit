@@ -216,6 +216,27 @@ class CpuSizing(Case):
             text = self.call("efficiency", days=90)
         self.assertEqual(self.cells(text, "steady")[7], "4")  # no range when every run asked the same
 
+    def test_an_efficient_small_run_does_not_keep_the_big_request(self):
+        # A later run on 1 CPU is >=60% efficient. Efficiency measured against that run's own 1 CPU is high,
+        # but the job still uses about one core. It must be sized from busy cores (-> 1), not left at the
+        # largest request any run ever made (8) just because one run's efficiency cleared 60%.
+        self.RUNS = {
+            "prior_keys":        [(8, 0.118, 2000), (2, 0.354, 2000), (1, 0.748, 2000)],  # busy .94 .71 .75 -> 1
+            "easyedit_baseline": [(8, 0.124, 2000), (5, 0.199, 2000), (1, 0.983, 2000)],  # busy .99 1.0 .98 -> 1
+        }
+        with mock.patch.object(mcp, "read_usage", lambda cfg, ids, days: self.fake_usage()):
+            text = self.call("efficiency", days=90)
+        self.assertEqual(self.cells(text, "prior_keys")[9], "1")         # was 8
+        self.assertEqual(self.cells(text, "easyedit_baseline")[9], "1")  # was 8
+        self.assertEqual(self.cells(text, "prior_keys")[7], "1–8")
+
+    def test_a_cpu_bound_job_keeps_its_cores(self):
+        # Every run uses most of its 8 cores: busy ~7.6, so the recommendation stays at the request, not lowered.
+        self.RUNS = {"loader": [(8, 0.95, 2000), (8, 0.90, 2000), (8, 0.92, 2000)]}
+        with mock.patch.object(mcp, "read_usage", lambda cfg, ids, days: self.fake_usage()):
+            text = self.call("efficiency", days=90)
+        self.assertEqual(self.cells(text, "loader")[9], "8")
+
 
 if __name__ == "__main__":
     unittest.main()
