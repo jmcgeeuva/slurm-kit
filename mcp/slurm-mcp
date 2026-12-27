@@ -2157,8 +2157,10 @@ def t_efficiency(args, cfg):
         peaks = [j["rss"] for j in ok if j["rss"]]
         req = max((j["req_mem"] or 0) for j in ok)
         cpus = max(j["cpus"] for j in ok)
+        cpu_reqs = sorted({j["cpus"] for j in ok if j["cpus"]})
         ngpu = max(j["gpus"] for j in ok)
         cpu_eff = [j["cpu_used"] / (j["elapsed"] * j["cpus"]) for j in ok if j["cpus"] and j["elapsed"]]
+        busy_cores = [j["cpu_used"] / j["elapsed"] for j in ok if j["elapsed"]]
         el = [j["elapsed"] for j in ok]
         limit = max((j["limit"] or 0) for j in ok)
         timeouts = sum(j["state"] == "TIMEOUT" for j in ok)
@@ -2191,8 +2193,9 @@ def t_efficiency(args, cfg):
             rec_mem = "-"
         ce = pct(cpu_eff, 0.9) if cpu_eff else None
         rec_cpu = cpus
-        if ce is not None and cpus > 1 and ce < 0.6:
-            rec_cpu = min(cpus, cpus_for(cpus * ce, gpu=ngpu > 0))
+        busy_p90 = pct(busy_cores, 0.9) if busy_cores else None
+        if ce is not None and busy_p90 is not None and cpus > 1 and ce < 0.6:
+            rec_cpu = min(cpus, cpus_for(busy_p90, gpu=ngpu > 0))
         rmem = re.match(r"^(\d+)G$", rec_mem)
         for j in ok:
             h = j["elapsed"] / 3600
@@ -2224,7 +2227,8 @@ def t_efficiency(args, cfg):
         conf = "low" if len(ok) < 3 else ("medium" if len(ok) < 10 else "high")
         stats.append((waste, (name, len(ok), f"{req:.0f}G" if req else "?", f"{peak:.1f}G" if peak else "?",
                               f"{mem_eff:.0%}" if mem_eff else "?", rec_mem, f"{waste:,.0f}",
-                              f"{cpus}", f"{pct(cpu_eff, 0.5):.0%}" if cpu_eff else "?", f"{rec_cpu}",
+                              (f"{cpu_reqs[0]}–{cpu_reqs[-1]}" if len(cpu_reqs) > 1 else f"{cpus}"),
+                              f"{pct(cpu_eff, 0.5):.0%}" if cpu_eff else "?", f"{rec_cpu}",
                               f"{fmt_time(max(el))[:-3]} / {fmt_time(limit)[:-3] if limit else '?'}", rec_time, gpu, rec_gpu, conf)))
         if ooms:
             notes.append(f"{name}: {ooms} run(s) ran out of memory; never lower its --mem.")
