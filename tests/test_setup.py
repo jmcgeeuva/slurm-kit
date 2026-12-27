@@ -107,5 +107,68 @@ class NoEnvironment(Case):
         self.assertIn("QUESTION FOR THE USER: which conda environments", self.plan(script="t.sbatch"))
 
 
+class PerProject(Case):
+    """Per-project config: host/account/out_root/env_setup can be set for one project, laid over the
+    global ones, and an unseen project is confirmed once before it runs."""
+
+    def setUp(self):
+        super().setUp()
+        call("config", account="demo_alloc")  # finish global setup, so only the project gate is left to test
+
+    def plan_vision(self):
+        return call("plan", remote_dir=str(self.proj), gpus=1, gpu_mem=40, script="train.sbatch")
+
+    def test_off_until_a_project_is_configured(self):
+        # No `projects` map yet: an unseen project just runs, no question.
+        text, err = self.plan_vision()
+        self.assertFalse(err, text)
+        self.assertNotIn("NEW PROJECT", text)
+
+    def test_new_project_asks_once_then_is_remembered(self):
+        call("config", project="other", host="clusterB")  # turns the feature on
+        text, err = self.plan_vision()                     # vision is new -> ask
+        self.assertTrue(err)
+        self.assertIn("NEW PROJECT", text)
+        self.assertIn("vision", text)
+        self.assertNotIn("SETUP NEEDED", text)
+        call("config", project="vision")                   # accept the globals
+        text, err = self.plan_vision()
+        self.assertFalse(err, text)
+        self.assertNotIn("NEW PROJECT", text)
+
+    def test_overrides_are_laid_over_globals(self):
+        call("config", project="vision", account="acctX", out_root="/scratch/vis/out")
+        cfg = mcp.load_config()
+        self.assertEqual(cfg["projects"]["vision"], {"account": "acctX", "out_root": "/scratch/vis/out"})
+        eff = mcp.usable(mcp.project_overlay(cfg, "vision"))
+        self.assertEqual((eff["account"], eff["out_root"]), ("acctX", "/scratch/vis/out"))
+        self.assertEqual(eff["host"], "local")                      # not overridden -> global
+        self.assertIs(mcp.project_overlay(cfg, "elsewhere"), cfg)   # unknown project -> global unchanged
+
+    def test_empty_entry_inherits_and_stops_asking(self):
+        call("config", project="vision")
+        cfg = mcp.load_config()
+        self.assertEqual(cfg["projects"]["vision"], {})
+        self.assertTrue(mcp.project_known(cfg, "vision"))
+        self.assertIs(mcp.project_overlay(cfg, "vision"), cfg)
+
+    def test_a_project_with_a_saved_env_is_not_regated(self):
+        call("config", project="other", host="clusterB")            # feature on
+        call("config", env_groups={"main": ["main"]}, project_envs={"vision": "main"})
+        text, err = self.plan_vision()
+        self.assertFalse(err, text)
+        self.assertNotIn("NEW PROJECT", text)
+
+    def test_other_settings_stay_global_even_with_project(self):
+        call("config", project="vision", launcher_model="opus", host="clusterB")
+        cfg = mcp.load_config()
+        self.assertEqual(cfg["launcher_model"], "opus")             # global
+        self.assertEqual(cfg["projects"]["vision"], {"host": "clusterB"})
+        self.assertEqual(cfg["host"], "local")                      # global host untouched
+
+    def test_demo_is_never_gated(self):
+        mcp.project_gate("slurm_plan", "vision", {"host": "demo", "projects": {"a": {}}})  # no raise
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -41,6 +41,7 @@ Nothing is set on install. The first time you ask for something, the agent asks 
 | `gpu_cap` | `{}` | NVIDIA compute capability for gres type names the built-in table doesn't know. One reported by a real job is used automatically. | `{"mygpu": "9.0"}` |
 | `env_groups` | `{}` | Conda environments you approved as interchangeable, preferred one first. slurm-kit suggests pairs and asks once. | `{"torch25": ["torch25", "torch211-cu128"]}` |
 | `project_envs` | `{}` | Which group each project uses, by project folder name. | `{"vision": "torch25"}` |
+| `projects` | `{}` | Per-project overrides for `host`, `account`, `out_root` and `env_setup`, by project folder name, laid over the global values. Set one with "use clusterB for the vision project". Once any project is set, slurm-kit asks before it runs a project it hasn't seen. Everything else stays global. | `{"vision": {"host": "clusterB"}}` |
 | `env_build` | `"login"` | Where a new environment is built: on the login node in the background, or `"job"` for a CPU job, if your site doesn't allow installs on login nodes. | `"job"` |
 | `env_declined` | `[]` | Pairs you said no to, so they aren't suggested again. | `["torch25+old-env"]` |
 | `envs` | `[]` | Conda environments the optional probe tests on each GPU type. The audit finds environments by itself. | `["torch25", "torch211-cu128"]` |
@@ -68,6 +69,29 @@ Keep one file per cluster and pick it with `SLURM_KIT_CONFIG` when you start the
 ```bash
 SLURM_KIT_CONFIG=~/.config/slurm-kit/clusterA.json claude
 ```
+
+## Per-project settings
+
+If you run different projects on different clusters from one machine, you don't need a separate file per cluster. Keep one config and give a project its own `host`, `account`, `out_root` or `env_setup`; they are laid over the global values, and anything you don't set is inherited.
+
+Ask "use clusterB and account alloc2 for the vision project", and slurm-kit stores it under `projects`, keyed by the project's folder name:
+
+```json
+{
+  "host": "clusterA",
+  "account": "alloc1",
+  "out_root": "/scratch/$USER/out",
+  "projects": {
+    "vision": {"host": "clusterB", "account": "alloc2"}
+  }
+}
+```
+
+Here jobs for `vision` go to `clusterB` on `alloc2` but still use the global `out_root`; every other project uses `clusterA` and `alloc1`.
+
+Once you have set any project this way, the first time slurm-kit meets a project with no entry it shows the global settings and asks whether they are right for it, before running anything — so a new project can't silently inherit the wrong cluster. Answer once and it remembers the project (a project it already picks an environment for counts as known). An empty entry means "these globals are fine". Until you set your first project, nothing changes: one global config, no questions.
+
+Only `host`, `account`, `out_root` and `env_setup` can differ per project. Environment groups, GPU facts, model choices and the rest stay global on purpose.
 
 ## Per-GPU environments
 

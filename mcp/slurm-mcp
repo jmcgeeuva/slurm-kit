@@ -107,6 +107,59 @@ def setup_gate(name, cfg):
         raise ClusterError(setup_questions(cfg))
 
 
+# ---------------------------------------------------------------- per-project config
+
+# Settings a project may set for itself, laid over the global ones. Everything else
+# (env groups, GPU facts, model choices, watch behaviour) stays global across projects.
+PROJECT_KEYS = ("host", "account", "out_root", "env_setup")
+
+
+def proj_name(args):
+    """The project a call is about: the last path segment of remote_dir, or ''."""
+    rd = (args.get("remote_dir") or "").strip().rstrip("/")
+    return "" if rd in ("", ".") else rd.split("/")[-1]
+
+
+def project_overlay(cfg, proj):
+    """A copy of cfg with the project's own host/account/out_root/env_setup laid over the
+    global ones. No effect until the user starts using per-project config (a non-empty
+    `projects` map) and this project has its own values; an empty entry inherits everything."""
+    ov = (cfg.get("projects") or {}).get(proj) if proj else None
+    if not ov:
+        return cfg
+    eff = dict(cfg)
+    for k in PROJECT_KEYS:
+        if str(ov.get(k) or "").strip():
+            eff[k] = ov[k]
+    return eff
+
+
+def project_known(cfg, proj):
+    """True once slurm-kit has recorded this project (confirmed, with or without overrides),
+    or it already picks an environment for it."""
+    return bool(proj) and (proj in (cfg.get("projects") or {}) or proj in (cfg.get("project_envs") or {}))
+
+
+def project_prompt(proj, cfg):
+    shown = {k: (cfg.get(k) or "") for k in PROJECT_KEYS}
+    return ('NEW PROJECT: slurm-kit has not seen the project "' + proj + '" before. QUESTION FOR THE USER '
+            "(ask now with your question tool if you have one; don't guess): it will use these global settings —\n"
+            + "\n".join(f"  {k}: {shown[k] or '(empty)'}" for k in PROJECT_KEYS)
+            + '\nAre these right for this project? If yes, call slurm_config with {"project": "' + proj + '"}. '
+              'If not, add the ones to change, e.g. slurm_config {"project": "' + proj + '", "host": "othercluster"}. '
+              "Either way slurm-kit records the project and won't ask again. If you can't ask the user (a background "
+              "agent), stop and return this.")
+
+
+def project_gate(name, proj, cfg):
+    """Once the user is using per-project config, ask once before running a tool for a project
+    slurm-kit has never seen, so a new project can't silently inherit the wrong cluster."""
+    if name == "slurm_config" or cfg.get("host") == "demo":
+        return
+    if (cfg.get("projects") or {}) and proj and not project_known(cfg, proj):
+        raise ClusterError(project_prompt(proj, cfg))
+
+
 # ---------------------------------------------------------------- transport
 
 class ClusterError(Exception):
@@ -456,15 +509,30 @@ def t_config(args, cfg):
         changes["max_fast_failures"] = max(0, int(changes["max_fast_failures"]))
     if str(changes.get("out_root", "")).startswith("~"):
         raise ClusterError("write out_root with $HOME or $USER, not ~: it is used inside quotes")
-    if "host" in changes:
+    proj_arg = (args.get("project") or "").strip().rstrip("/").split("/")[-1]
+    if "host" in changes and not proj_arg:  # a project's own host never changes the global demo flag
         cfg.pop("demo", None)
         if changes["host"] == "demo":
             cfg["demo"] = True  # chosen, not a leftover default
+    entry = {}
+    if proj_arg:  # host/account/out_root/env_setup go into the project's own entry, not the global ones
+        entry = {k: changes.pop(k) for k in PROJECT_KEYS if k in changes}
     if changes:
         cfg.update(changes)
+    if proj_arg:  # create/update the entry; an empty one still records the project as seen
+        projects = dict(cfg.get("projects") or {})
+        cur = dict(projects.get(proj_arg) or {})
+        cur.update(entry)
+        projects[proj_arg] = cur
+        cfg["projects"] = projects
+    if changes or proj_arg:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(cfg, indent=2) + "\n")
     note = " (demo mode: a built-in fake cluster; set host to use a real one)" if cfg["host"] == "demo" else ""
+    if proj_arg:
+        eff = project_overlay(cfg, proj_arg)
+        note += "\n\nProject '" + proj_arg + "' uses: " + ", ".join(
+            f"{k}={eff.get(k) or '(empty)'}" for k in PROJECT_KEYS) + " (blank = the global value above)."
     if unanswered(cfg):
         note = "\n\n" + setup_questions(cfg)
     return f"Config file: {p}\n" + json.dumps(cfg, indent=2) + note
@@ -1047,7 +1115,7 @@ def read_script(args, cfg):
 
 def project_envs(args, cfg):
     """The environments a run may use: given, else the project's saved group, else the script's own."""
-    proj = (args.get("remote_dir") or "").rstrip("/").split("/")[-1]
+    proj = proj_name(args)
     given = str_list(args.get("envs"))
     groups, saved = cfg.get("env_groups") or {}, (cfg.get("project_envs") or {}).get(proj)
     res = {"project": proj, "saved": bool(saved), "envs": given, "from": "given"}
@@ -3863,9 +3931,14 @@ TOOLS = {
                      "job output goes), workdir (where project repos live), gpu_scout (off/on/auto), env_setup (shell "
                      "line that makes `conda activate` work in a job) and envs (conda environments to probe). Host, account, "
                      "out_root and env_setup are empty until the user answers: ask, never guess; \"none\" is a valid "
-                     "answer for account and env_setup.",
+                     "answer for account and env_setup. Pass project to set host/account/out_root/env_setup for "
+                     "one project only (laid over the global ones); when slurm-kit meets a project it has never seen it "
+                     "asks the user once before running.",
                      S(host={"type": "string"}, account={"type": "string"},
                        out_root={"type": "string"}, workdir={"type": "string"},
+                       project={"type": "string", "description": "set host/account/out_root/env_setup for this project "
+                                "(by folder name) instead of globally; with no other field, just records the project as "
+                                "seen so it stops asking. Other settings are always global."},
                        gpu_scout={"type": "string", "enum": ["off", "on", "auto"]}, env_setup={"type": "string"},
                        envs={"type": "array", "items": {"type": "string"}}, scout_min_pending={"type": "integer"},
                        gpu_mem={"type": "object", "description": "GB per GPU by gres type, for types the built-in table lacks"},
@@ -4107,9 +4180,15 @@ def handle(msg):
         if name not in TOOLS:
             raise LookupError(f"unknown tool {name}")
         try:
+            args = p.get("arguments") or {}
             cfg = load_config()
             setup_gate(name, cfg)
-            text = TOOLS[name][0](p.get("arguments") or {}, cfg if name == "slurm_config" else usable(cfg))
+            if name == "slurm_config":
+                text = TOOLS[name][0](args, cfg)
+            else:
+                proj = proj_name(args)
+                project_gate(name, proj, cfg)
+                text = TOOLS[name][0](args, usable(project_overlay(cfg, proj)))
             return {"content": [{"type": "text", "text": text}], "isError": False}
         except (ClusterError, KeyError, ValueError) as e:
             return {"content": [{"type": "text", "text": f"Error: {e}"}], "isError": True}
