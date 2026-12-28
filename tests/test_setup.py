@@ -282,12 +282,14 @@ class StaleSizing(Case):
                          export={"CONDA_ENV": "bound-blackwell"})
         self.assertNotIn("STALE MEASUREMENTS", text)
         self.assertEqual(self.mem_row(text), "36G")  # peak × 1.2
+        self.assertNotIn("(the floor;", text)  # 36G came from the margin, not the floor
 
     def test_small_jobs_get_at_least_peak_plus_the_floor(self):
         now = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
         text = self.plan(self.runs(7.5, now, commit="ac5d696"))
         self.assertNotIn("STALE MEASUREMENTS", text)
         self.assertEqual(self.mem_row(text), "12G")  # 7.5 + 4; peak × 1.2 alone gave 9G, below the 9.9G seen later
+        self.assertIn("peak + 4G (the floor; peak × 1.2 would be 9G)", text)
         with mock.patch.object(mcp, "read_usage", lambda cfg, ids, days: self.runs(7.5, now)):
             eff = self.call("efficiency", days=30)
         self.assertIn("| 12G |", eff)

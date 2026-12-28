@@ -2941,6 +2941,12 @@ def t_plan(args, cfg):
         safe_note = ("Safe mode: memory ≥ measured peak × 1.5 (estimates × 1.25, at least + 4G), CPUs × 1.5 (at least "
                      "+ 1), GPU memory + 15%, time × 2 of the longest run (estimates × 1.3). The job may wait longer and "
                      "uses more of your allocation, but is much less likely to run out of memory or time.")
+    m = need.get("margin", headroom)
+    mem_from = src + f", peak × {1 + m:.1f}"
+    pk = need.get("peak")
+    if pk and need.get("mem") and abs(need["mem"] - (pk + MEM_FLOOR_GB)) < 0.01 and pk * (1 + m) < pk + MEM_FLOOR_GB:
+        # small jobs: say the floor set it, or "peak × 1.2" reads wrong next to a number well above it
+        mem_from = src + f", peak + {MEM_FLOOR_GB}G (the floor; peak × {1 + m:.1f} would be {pk * (1 + m):.0f}G)"
     lines = ["## What the run needs",
              table(["", "Value", "From"], [
                  ("GPUs", n, "given" if "gpus" in given else src),
@@ -2951,7 +2957,7 @@ def t_plan(args, cfg):
                   (src + (", faster with more CPUs (see note)" if need.get("cpu_note") else
                           ", about one busy core (single-threaded)" if cpus0 == 1 else ", 90th pct busy cores × 1.5") if cpus else "-")),
                  ("--mem", f"{mem:.0f}G" if mem else "script/default", "given" if "mem" in given else
-                  (src + f", peak × {1 + need.get('margin', headroom):.1f}" if mem else "-")),
+                  (mem_from if mem else "-")),
                  ("--time", fmt_time(tsec) if tsec else "script/default", "given" if "time" in given else
                   (src + ", longest × 1.5 (at least + 1 h; × 3 if run times vary)" if tsec else "-"))])]
     if safe:
