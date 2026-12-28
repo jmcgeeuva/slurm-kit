@@ -2908,7 +2908,9 @@ def t_plan(args, cfg):
             cc = code_changed(jobs, name, args.get("remote_dir"), cfg)
             if cc:
                 need["code_note"] = cc
-            stale = [] if ids else stale_measurements(jobs, name, args, cc)
+            # runs picked by id are checked too: hand-submitted runs (no commit stamp) are the usual reason to pass ids,
+            # and their names need not match this job's, so the name filter is dropped for them
+            stale = stale_measurements(jobs, None if ids else name, args, cc)
             if cc and not ids:
                 stale = ["the code changed"] + stale
             if stale and need.get("peak"):

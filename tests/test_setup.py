@@ -284,6 +284,16 @@ class StaleSizing(Case):
         self.assertEqual(self.mem_row(text), "36G")  # peak × 1.2
         self.assertNotIn("(the floor;", text)  # 36G came from the margin, not the floor
 
+    def test_unstamped_runs_passed_by_id_get_the_wide_margin(self):
+        now = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+        jobs = self.runs(12.1, now)
+        for j in jobs.values():
+            j["name"] = "ddp_check"  # submitted by hand under another name than the one planned
+        text = self.plan(jobs, job_ids=list(jobs), remote_dir=str(self.proj))
+        self.assertIn("STALE MEASUREMENTS", text)
+        self.assertIn("submitted outside slurm-kit", text)
+        self.assertEqual(self.mem_row(text), "18G")  # 12.1 × 1.5, not peak + 4G (16G)
+
     def test_small_jobs_get_at_least_peak_plus_the_floor(self):
         now = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
         text = self.plan(self.runs(7.5, now, commit="ac5d696"))
