@@ -3,6 +3,10 @@
 ## [Unreleased]
 ### Added
 - Per-project config: `slurm_config` takes a `project` argument to set `host`, `account`, `out_root` or `env_setup` for one project, stored under `projects` and laid over the global values. Once any project is set, the first time slurm-kit meets a project it has no entry for it shows the global settings and asks whether they are right for it before running, so a new project can't silently inherit the wrong cluster. A project it already picks an environment for counts as known. Without any project set, nothing changes: one global config, no questions. See [CONFIG.md](docs/CONFIG.md#per-project-settings).
+### Changed
+- `--mem` is never less than the measured peak + 4G (was + 2G), in `slurm_plan`, `slurm_efficiency` and `slurm-rightsize`. A small job saves almost nothing from a tighter limit, while running out costs a retry and a second wait. In a real run, a 2-minute smoke test measured at 7.5G was sized to 9G and peaked at exactly 9G, while the same code had peaked at 9.9G minutes earlier with more memory allowed.
+- `slurm_plan` prints `STALE MEASUREMENTS` and sizes `--mem` at peak × 1.5 (instead of × 1.1–1.2) when the measured runs may not describe this one: they were submitted outside slurm-kit (no commit stamp, so the code they ran is unknown), they used a different environment variable (`CONDA_ENV` and the like) than this run exports, the code changed, or the newest is more than 30 days old. The code-change check alone could not see runs submitted by hand, and nothing noticed a switch from PyTorch 2.5 to 2.11 (`bound` → `bound-blackwell`), which raised the same smoke test's memory by a third.
+- With `script` and `export`, `slurm_plan` falls back to runs that differ only in that environment variable when no run matches exactly, instead of reporting no measurements; the change is named in `STALE MEASUREMENTS`.
 
 ## [0.19.0] - 2026-12-24
 ### Changed

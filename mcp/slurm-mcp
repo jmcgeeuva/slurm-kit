@@ -1901,6 +1901,13 @@ SBATCH_VALUE_OPTS = {"-p", "-A", "-J", "-t", "-c", "-o", "-e", "-a", "-d", "-G",
                      "--error", "--array", "--dependency", "--gres", "--constraint", "--mem", "--nice", "--export",
                      "--qos", "--chdir", "--nodelist", "--exclude", "--gpus", "--ntasks"}
 PLUGIN_EXPORTS = {"SLURM_KIT_OUT", "RIVANNA_OUT"}
+# --mem is never less than the measured peak + this many GB. A small job saves almost nothing from a tighter limit, while
+# running out costs a retry and a second wait in the queue (a 2-minute smoke test peaking at 7.5G went to 9.9G on the
+# same code under a newer PyTorch: peak × 1.2 + 2G was not enough, + 4G was).
+MEM_FLOOR_GB = 4
+STALE_DAYS = 30            # measurements older than this may not describe the code and environment that run now
+STALE_MARGIN = 0.5         # memory margin (peak × 1.5) when the measurements may be stale
+ENV_VAR = re.compile(r"(?:^|_)(?:ENV|ENV_NAME|VENV)$")  # exported variables that pick a software environment
 
 
 def submit_variant(line, script=None, script_args=None, export=None):
@@ -1937,7 +1944,7 @@ def submit_variant(line, script=None, script_args=None, export=None):
 
 def read_usage(cfg, ids=None, days=7):
     """Per-job usage from sacct: requested vs peak memory, CPU time, GPUs, GPU memory/utilization."""
-    fields = "JobID,JobName,State,Elapsed,Timelimit,AllocCPUS,TotalCPU,ReqMem,MaxRSS,AllocTRES,TRESUsageInMax,Partition,StdOut,SubmitLine"
+    fields = "JobID,JobName,State,Elapsed,Timelimit,AllocCPUS,TotalCPU,ReqMem,MaxRSS,AllocTRES,TRESUsageInMax,Partition,StdOut,End,SubmitLine"
     out = (run(f"sacct -u $USER -j {','.join(ids)} -n -P --format={fields}", cfg, timeout=120) if ids
            else sacct_days(fields, days, cfg))
     jobs = {}
@@ -1949,7 +1956,8 @@ def read_usage(cfg, ids=None, days=7):
         jid, name, state, elapsed, limit, cpus, totcpu, reqmem, maxrss, alloc, usage = f[:11]
         partition = f[11] if len(f) > 11 else ""
         stdout = f[12] if len(f) > 12 else ""
-        submit = "|".join(f[13:]) if len(f) > 13 else ""
+        end = f[13] if len(f) > 13 else ""
+        submit = "|".join(f[14:]) if len(f) > 14 else ""
         base, step = (jid.split(".", 1) + [""])[:2]
         j = jobs.setdefault(base, {"id": base, "rss": 0.0, "gpumem": 0.0, "gpuutil": None})
         if not step:
@@ -1958,6 +1966,7 @@ def read_usage(cfg, ids=None, days=7):
                      req_mem=to_gb(tres(alloc, "mem") or reqmem.rstrip("n").rstrip("c")),
                      gpus=int(tres(alloc, "gres/gpu") or 0),
                      partition=partition.split(",")[0], variant=submit_variant(submit), stdout=stdout,
+                     end=end if re.match(r"\d{4}-\d\d-\d\dT", end) else None,
                      commit=(re.search(r"--comment=" + KIT_TAG + r"@([0-9a-f]{7,40})", submit) or [None, None])[1],
                      retry=":retry" in submit,
                      task=base.split("_", 1)[1] if "_" in base and base.split("_", 1)[1].isdigit() else None,
@@ -2188,7 +2197,7 @@ def t_efficiency(args, cfg):
         elif at_limit:
             rec_mem = "keep"
         elif peak:
-            rec_mem = f"{max(peak * (1 + headroom), peak + 2):.0f}G"
+            rec_mem = f"{max(peak * (1 + headroom), peak + MEM_FLOOR_GB):.0f}G"
         else:
             rec_mem = "-"
         ce = pct(cpu_eff, 0.9) if cpu_eff else None
@@ -2277,7 +2286,7 @@ def t_efficiency(args, cfg):
     head = ["Job name", "Runs", "Mem req", "Peak mem", "Mem eff (median)", "→ --mem", "Unused GB·h", "CPUs", "CPU eff (median)",
             "→ --cpus-per-task", "Longest / limit", "→ --time", "GPU used (peak mem, util)", "→ --gres", "Confidence"]
     return ("Totals: " + "; ".join(summary) + ".\n\n" + table(head, rows) +
-            f"\n\nSized as: --mem = largest peak × {1 + headroom:.1f} (at least peak + 2G); --cpus-per-task from the "
+            f"\n\nSized as: --mem = largest peak × {1 + headroom:.1f} (at least peak + {MEM_FLOOR_GB}G); --cpus-per-task from the "
             "90th-percentile CPU use × 1.5 (1 when the job uses about one core); --time = longest run × 1.5, rounded up to 15 min. GPU memory/utilization "
             "are high-water marks; → --gres = of the partitions and GPU types you have used, the one whose memory holds the peak + 5% (at "
             "least peak + 2G), preferring the fastest-starting wait range for you (≤15 min, ≤1 h, ≤4 h; from at least 3 of "
@@ -2605,7 +2614,7 @@ def measured_need(jobs, name, ids, headroom):
             hr = max(hr, 0.5)
             need["var_note"] = (f"peak memory varies {max(peaks) / statistics.median(peaks):.1f}× across runs, so the "
                                 "margins are wider; if this name covers different work, give each its own job name")
-        need["mem"] = max(peak * (1 + hr), peak + 2)
+        need["mem"] = max(peak * (1 + hr), peak + MEM_FLOOR_GB)
         need["margin"] = hr
         if ooms:  # one automatic retry gets twice the memory that ran out
             need["mem"] = max(need["mem"], max(j["req_mem"] or 0 for j in ooms) * 2)
@@ -2708,6 +2717,35 @@ def code_changed(jobs, name, rdir, cfg):
         return None
     return (f"the code changed since the last measured run ({last[:7]} → {lines[0][:7]}: {lines[1]}). Its memory and "
             "time may differ: run a smoke test first (slurm-launch does), or ask the user whether the change matters")
+
+
+def stale_measurements(jobs, name, args, code_note=None, now=None):
+    """Reasons the measured runs may not describe the run about to start, besides a known code change: they were
+    submitted outside slurm-kit (no commit stamp, so the code they ran is unknown), they ran under a different
+    environment than this run exports (a newer PyTorch can need much more memory), or they are old. [] when none."""
+    runs = [j for j in jobs.values() if (not name or j.get("name") == name) and j.get("state") in ("COMPLETED", "TIMEOUT")]
+    if not runs:
+        return []
+    why = []
+    if args.get("remote_dir") and not code_note and not any(j.get("commit") for j in runs):
+        why.append("the measured runs were submitted outside slurm-kit, so the code they ran is unknown")
+    want = {k: str(v) for k, v in (args.get("export") or {}).items() if ENV_VAR.search(k)}
+    if want:
+        had = set()
+        for j in runs:
+            ex = dict((j.get("variant") or (None, None, ()))[2])
+            had.add(tuple((k, ex.get(k, "<default>")) for k in sorted(want)))
+        now_env = tuple(sorted(want.items()))
+        if had != {now_env}:
+            seen = sorted({v for t in had for _, v in t})
+            why.append(f"this run uses {', '.join(f'{k}={v}' for k, v in now_env)} but the measured runs used "
+                       f"{', '.join(seen)}")
+    ends = [datetime.strptime(j["end"][:19], "%Y-%m-%dT%H:%M:%S") for j in runs if j.get("end")]
+    if ends:
+        age = ((now or datetime.now()) - max(ends)).days
+        if age > STALE_DAYS:
+            why.append(f"the newest measured run is {age} days old")
+    return why
 
 
 def gpu_oom_floor(jobs, name, cfg):
@@ -2843,7 +2881,15 @@ def t_plan(args, cfg):
         jobs = read_usage(cfg, ids, int(args.get("days", 90)))
         if args.get("script") and (args.get("script_args") or args.get("export") or args.get("by_task")):
             variant = submit_variant(None, args["script"], args.get("script_args"), args.get("export"))
-            jobs = {k: j for k, j in jobs.items() if j.get("variant") == variant and (not name or j.get("name") == name)}
+            same = {k: j for k, j in jobs.items() if j.get("variant") == variant and (not name or j.get("name") == name)}
+            if not same:
+                # no run of exactly this submission: runs that differ only in the environment they picked (CONDA_ENV
+                # and the like) did the same work, so they still measure it; stale_measurements flags the change
+                def no_env(v):
+                    return v and (v[0], v[1], tuple(kv for kv in v[2] if not ENV_VAR.search(kv[0])))
+                same = {k: j for k, j in jobs.items() if no_env(j.get("variant")) == no_env(variant)
+                        and (not name or j.get("name") == name)}
+            jobs = same
         if args.get("array"):
             args["by_task"] = True  # an array (or a few of its tasks) is sized task by task where tasks have history
             want = set()
@@ -2862,6 +2908,15 @@ def t_plan(args, cfg):
             cc = code_changed(jobs, name, args.get("remote_dir"), cfg)
             if cc:
                 need["code_note"] = cc
+            stale = [] if ids else stale_measurements(jobs, name, args, cc)
+            if cc and not ids:
+                stale = ["the code changed"] + stale
+            if stale and need.get("peak"):
+                # the measured peak is a lower bound, not an estimate: give it the margin of a run with no history
+                need["mem"] = max(need["mem"], need["peak"] * (1 + STALE_MARGIN), need["peak"] + MEM_FLOOR_GB)
+                need["margin"] = max(need.get("margin", headroom), STALE_MARGIN)
+            if stale:
+                need["stale_note"] = "; ".join(stale)
         if floors and need.get("mem"):
             need["mem"] = max(need["mem"], max(floors.values()))
             need["alloc_note"] = (f"{len(floors)} run(s) died early because the node ran out of memory while using far "
@@ -2906,6 +2961,9 @@ def t_plan(args, cfg):
                     .replace("peak + 5% (at least + 2G)", "peak + 5% (at least + 2G), + 15% (safe mode)"))
     if need.get("code_note"):
         lines.append("CODE CHANGED: " + need["code_note"])
+    if need.get("stale_note"):
+        lines.append(f"STALE MEASUREMENTS: {need['stale_note']}. --mem uses peak × {1 + STALE_MARGIN:.1f} (at least "
+                     f"+ {MEM_FLOOR_GB}G) instead of the usual margin; smoke-test before a long or large run.")
     for k in ("time_note", "util_note", "alloc_note", "cpu_note", "var_note", "gpu_oom_note"):
         if need.get(k):
             lines.append(f"Note: {need[k]}.")

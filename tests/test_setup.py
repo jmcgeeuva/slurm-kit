@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """First run: nothing is preset, the tools return setup questions, and a Python job without an environment is refused."""
 import json, os, sys, tempfile, unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -237,6 +238,59 @@ class CpuSizing(Case):
             text = self.call("efficiency", days=90)
         self.assertEqual(self.cells(text, "loader")[9], "8")
 
+
+
+class StaleSizing(Case):
+    """Memory sized from runs that may not describe this one gets a wider margin, and no job gets less than its
+    peak + MEM_FLOOR_GB. Reproduces a smoke test measured in September (7.5G peak, submitted by hand, default
+    environment) and rerun in December under CONDA_ENV=bound-blackwell, where the same code peaked at 9.9G."""
+
+    def runs(self, peak, end, commit=None, export=()):
+        jobs = {}
+        for i in range(3):
+            jid = str(19405706 + i)
+            jobs[jid] = dict(id=jid, name="unimask-smoke", state="COMPLETED", elapsed=60, limit=1800, cpus=8,
+                             cpu_used=50, req_mem=64.0, rss=peak, gpus=1, gpuutil=50, gpumem=4.0, partition="gpu",
+                             end=end, commit=commit, retry=False, task=None, gtype="a40", stdout="",
+                             variant=("smoke.sbatch", (), tuple(export)))
+        return jobs
+
+    def mem_row(self, text):
+        for line in text.splitlines():
+            if line.startswith("| --mem "):
+                return [c.strip() for c in line.strip().strip("|").split("|")][1]
+        self.fail("no --mem row:\n" + text)
+
+    def plan(self, jobs, **args):
+        with mock.patch.object(mcp, "read_usage", lambda cfg, ids, days: jobs), \
+             mock.patch.object(mcp, "code_changed", lambda *a: None):
+            return self.call("plan", name="unimask-smoke", script="smoke.sbatch", **args)
+
+    def test_old_unstamped_runs_in_another_env_get_the_wide_margin(self):
+        text = self.plan(self.runs(30.0, "2026-09-10T23:25:23"), remote_dir=str(self.proj),
+                         export={"CONDA_ENV": "bound-blackwell"})
+        self.assertIn("STALE MEASUREMENTS", text)
+        self.assertIn("submitted outside slurm-kit", text)
+        self.assertIn("CONDA_ENV=bound-blackwell but the measured runs used <default>", text)
+        self.assertIn("days old", text)
+        self.assertEqual(self.mem_row(text), "45G")  # peak × 1.5, not × 1.2 (36G)
+
+    def test_recent_stamped_runs_in_the_same_env_keep_the_usual_margin(self):
+        now = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+        env = (("CONDA_ENV", "bound-blackwell"),)
+        text = self.plan(self.runs(30.0, now, commit="ac5d696", export=env), remote_dir=str(self.proj),
+                         export={"CONDA_ENV": "bound-blackwell"})
+        self.assertNotIn("STALE MEASUREMENTS", text)
+        self.assertEqual(self.mem_row(text), "36G")  # peak × 1.2
+
+    def test_small_jobs_get_at_least_peak_plus_the_floor(self):
+        now = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+        text = self.plan(self.runs(7.5, now, commit="ac5d696"))
+        self.assertNotIn("STALE MEASUREMENTS", text)
+        self.assertEqual(self.mem_row(text), "12G")  # 7.5 + 4; peak × 1.2 alone gave 9G, below the 9.9G seen later
+        with mock.patch.object(mcp, "read_usage", lambda cfg, ids, days: self.runs(7.5, now)):
+            eff = self.call("efficiency", days=30)
+        self.assertIn("| 12G |", eff)
 
 if __name__ == "__main__":
     unittest.main()

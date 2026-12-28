@@ -19,7 +19,7 @@ Smaller, accurate requests start sooner (the scheduler and backfill fit them int
 
 ## 2. Read it with care
 
-- **Memory:** recommended `--mem` = largest observed peak × 1.2, at least peak + 2G. Never lower a job that has ever run out of memory (`raise` in the table).
+- **Memory:** recommended `--mem` = largest observed peak × 1.2, at least peak + 4G. Never lower a job that has ever run out of memory (`raise` in the table).
 - **Peak equal to the request without running out** ("keep"): the cgroup counts file cache, which fills whatever you give it. The real need is unknown. Keep the value, or test one run lower and look for OOM before changing the rest.
 - **Peaks vary a lot across array tasks:** the tool names the heaviest tasks. Look up which inputs they ran (`SLURM_ARRAY_TASK_ID` mapping in the script). Better than sizing every task for the worst one: split the heavy inputs into their own submission with a larger `--mem`, and size the rest from the median.
 - **CPUs:** low CPU efficiency on a GPU job usually means the request is bigger than the data loader uses. Recommended count = 90th-percentile use × 1.5. Keep at least `num_workers + 1` of the data loader. If CPU efficiency is high and GPU utilization low, the job is input-bound: more CPUs, not fewer.
